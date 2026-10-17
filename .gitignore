@@ -1,0 +1,8 @@
+# PlatformIO local build cache and dependencies
+.pio/
+.vscode/
+.system_generated/
+
+# Compiled binaries
+*.bin
+*.elf
