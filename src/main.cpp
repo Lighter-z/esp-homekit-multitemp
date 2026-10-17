@@ -16,11 +16,7 @@
 const int PIN_ONEWIRE_12 = 12; // GPIO12: 第一路 DS18B20 (最多挂 4 个)
 const int PIN_ONEWIRE_13 = 13; // GPIO13: 第二路 DS18B20 (最多挂 4 个)
 
-// 2. 状态与按键引脚
-const int PIN_LED        = 2;  // GPIO2:  板载指示灯 (低电平点亮)
-const int PIN_BUTTON     = 0;  // GPIO0:  物理轻触按键 (长按6秒重置网络)
-
-// 3. 1.44寸 ST7735S SPI 屏幕引脚与方向定义 (128x128)
+// 2. 1.44寸 ST7735S SPI 屏幕引脚与方向定义 (128x128)
 const int TFT_DC         = 4;  // GPIO4:  屏幕 A0 / DC (数据/命令选择)
 const int TFT_MOSI       = 5;  // GPIO5:  屏幕 SDA (SPI 数据输入)
 const int TFT_SCLK       = 14; // GPIO14: 屏幕 SCL (SPI 时钟)
@@ -62,10 +58,6 @@ int totalActiveSensors = 0;
 // Web 服务器与本地 WebOTA
 ESP8266WebServer httpServer(80);
 ESP8266HTTPUpdateServer httpUpdater;
-
-// 按键长按与消抖状态机
-unsigned long btnPressStartTime = 0;
-bool btnLastState = HIGH;
 
 // 将 64 位 ROM 芯片地址格式化为十六进制字符串
 String formatDeviceAddress(DeviceAddress addr) {
@@ -221,8 +213,6 @@ void readAndNotifyTemperatures() {
     ds12.requestTemperatures();
     ds13.requestTemperatures();
 
-    digitalWrite(PIN_LED, LOW); // 采集闪灯示意
-
     for (int i = 0; i < totalActiveSensors; i++) {
         SensorMetadata &s = activeSensors[i];
         float t = (s.pin == 12) ? ds12.getTempC(s.address) : ds13.getTempC(s.address);
@@ -243,8 +233,6 @@ void readAndNotifyTemperatures() {
     for (int i = totalActiveSensors; i < 8; i++) {
         updateScreenSlot(i, 0.0, false);
     }
-
-    digitalWrite(PIN_LED, HIGH);
 }
 
 // ======================== Web 状态仪表盘 ========================
@@ -301,10 +289,6 @@ void setup() {
     Serial.println("\n\n==============================================");
     Serial.println("  ESP-12F Multi-DS18B20 with ST7789 Display   ");
     Serial.println("==============================================");
-
-    pinMode(PIN_LED, OUTPUT);
-    pinMode(PIN_BUTTON, INPUT_PULLUP);
-    digitalWrite(PIN_LED, HIGH);
 
     // 1. 初始化 1.44寸 ST7735S 屏幕 (128x128)
     Serial.println("[ST7735] 正在初始化屏幕 (1.44寸 128x128, RESET: GPIO16)...");
@@ -376,28 +360,4 @@ void loop() {
         lastTempReadTime = millis();
         readAndNotifyTemperatures();
     }
-
-    // 4. 物理按键长按 6 秒重置检测
-    bool btnCurrent = digitalRead(PIN_BUTTON);
-    if (btnLastState == HIGH && btnCurrent == LOW) {
-        btnPressStartTime = millis();
-    } else if (btnCurrent == LOW) {
-        if (millis() - btnPressStartTime >= 6000) {
-            Serial.println("[Button] 长按超过 6 秒，清除配置重启进入 AP 配网...");
-            tft.fillScreen(COLOR_BLACK);
-            tft.setTextColor(COLOR_RED, COLOR_BLACK);
-            tft.setTextSize(1);
-            tft.setCursor(28, 56);
-            tft.print("Resetting...");
-            for (int i = 0; i < 5; i++) {
-                digitalWrite(PIN_LED, LOW); delay(80);
-                digitalWrite(PIN_LED, HIGH); delay(80);
-            }
-            homekit_storage_reset();
-            WiFiManager wm;
-            wm.resetSettings();
-            ESP.restart();
-        }
-    }
-    btnLastState = btnCurrent;
 }
