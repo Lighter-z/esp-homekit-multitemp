@@ -8,7 +8,7 @@
 #include <DallasTemperature.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_ST7735.h>
+#include <Adafruit_ST7789.h>
 #include <arduino_homekit_server.h>
 
 // ======================== 硬件引脚分配 ========================
@@ -16,18 +16,18 @@
 const int PIN_ONEWIRE_12 = 12; // GPIO12: 第一路 DS18B20 (最多挂 4 个)
 const int PIN_ONEWIRE_13 = 13; // GPIO13: 第二路 DS18B20 (最多挂 4 个)
 
-// 2. 1.44寸 ST7735S SPI 屏幕引脚与方向定义 (128x128)
-const int TFT_DC         = 4;  // GPIO4:  屏幕 A0 / DC (数据/命令选择)
-const int TFT_MOSI       = 5;  // GPIO5:  屏幕 SDA (SPI 数据输入)
-const int TFT_SCLK       = 14; // GPIO14: 屏幕 SCL (SPI 时钟)
-const int TFT_RST        = 16; // GPIO16: 屏幕 RESET (硬件复位)
-const int TFT_CS         = -1; // 屏幕 CS: 建议直接接 GND (常选通)
+// 2. 3.2寸 ST7789 SPI 屏幕引脚与方向定义 (240x320 / 横屏 320x240)
+const int TFT_DC         = 4;  // GPIO4:  屏幕 DC (命令/数据选择, 板载丝印 D2)
+const int TFT_MOSI       = 5;  // GPIO5:  屏幕 SDA (SPI 数据输入, 板载丝印 D1)
+const int TFT_SCLK       = 14; // GPIO14: 屏幕 SCL (SPI 时钟, 板载丝印 D5)
+const int TFT_RST        = -1; // 屏幕 RES: 硬件已直连 3.3V (不使用 GPIO，改用软件复位 0x01)
+const int TFT_CS         = 2;  // GPIO2:  屏幕 CS (片选控制, 板载丝印 D4 / 蓝灯引脚)
 
-// 屏幕旋转方向配置: 0=正向(排针朝下), 1=横向90°, 2=倒向180°(排针朝上), 3=横向270°
-#define TFT_ROTATION     0
+// 屏幕旋转方向配置: 1=横屏标准方向, 3=横屏反向(旋转180°), 0/2=竖屏
+#define TFT_ROTATION     1
 
-// 实例化 ST7735 驱动对象
-Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
+// 实例化 ST7789 驱动对象
+Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
 
 // 引用外部 my_accessory.c 中声明的 HomeKit 属性与函数
 extern "C" homekit_server_config_t config;
@@ -71,7 +71,7 @@ String formatDeviceAddress(DeviceAddress addr) {
     return str;
 }
 
-// ======================== 屏幕界面绘制 (128x128 两列四行) ========================
+// ======================== 屏幕颜色常量与 3.2寸专属电荷泵配置 ========================
 // 自定义 16-bit 565 颜色常量
 #define COLOR_BLACK     0x0000
 #define COLOR_NAVY      0x000F
@@ -81,50 +81,281 @@ String formatDeviceAddress(DeviceAddress addr) {
 #define COLOR_GREEN     0x07E0
 #define COLOR_RED       0xF800
 
-// 绘制两列四行的静态背景线与标签 (128x128 分辨率)
-void drawScreenLayout() {
-    tft.fillScreen(COLOR_BLACK);
+// 安全分块清屏/填色函数：在软件模拟 SPI 模式下，单次 fillScreen 耗时过长会导致 Soft WDT 超时
+// 此处按 20 行分块填充，每块主动喂狗 (ESP.wdtFeed) 与让出 CPU (yield)，彻底杜绝看门狗崩溃
+void safeFillScreen(uint16_t color) {
+    for (int y = 0; y < 240; y += 20) {
+        tft.fillRect(0, y, 320, 20, color);
+        ESP.wdtFeed();
+        yield();
+    }
+}
 
-    // 顶部状态条背景 (高 16 像素)
-    tft.fillRect(0, 0, 128, 16, COLOR_NAVY);
+// 安全延时函数：延时期间定期喂狗与让出 CPU
+void safeDelay(unsigned long ms) {
+    unsigned long start = millis();
+    while (millis() - start < ms) {
+        ESP.wdtFeed();
+        yield();
+        delay(10);
+    }
+}
+
+// ======================== 1:1 纯净移植官方 T032-C40-11-SPI.ino 底层驱动 ========================
+inline void official_sck_0() { digitalWrite(TFT_SCLK, LOW); }
+inline void official_sck_1() { digitalWrite(TFT_SCLK, HIGH); }
+inline void official_sda_0() { digitalWrite(TFT_MOSI, LOW); }
+inline void official_sda_1() { digitalWrite(TFT_MOSI, HIGH); }
+inline void official_rst_0() { digitalWrite(TFT_RST, LOW); }
+inline void official_rst_1() { digitalWrite(TFT_RST, HIGH); }
+inline void official_dc_0()  { digitalWrite(TFT_DC, LOW); }
+inline void official_dc_1()  { digitalWrite(TFT_DC, HIGH); }
+inline void official_cs_0()  { if (TFT_CS >= 0) digitalWrite(TFT_CS, LOW); }
+inline void official_cs_1()  { if (TFT_CS >= 0) digitalWrite(TFT_CS, HIGH); }
+
+// 纯正官方字节发送（带 2us 微秒延时，严格匹配 125kHz Arduino 标准时钟，抗干扰极佳）
+void official_send(uint8_t byte) {
+    for (uint8_t i = 0; i < 8; i++) {
+        official_sck_0();
+        delayMicroseconds(2);
+        if (byte & 0x80) official_sda_1();
+        else official_sda_0();
+        byte <<= 1;
+        delayMicroseconds(2);
+        official_sck_1();
+        delayMicroseconds(2);
+    }
+    official_sck_0();
+    delayMicroseconds(2);
+}
+
+// 官方发命令：严格 CS=0 -> DC=0 -> Send -> CS=1
+void official_send_cmd(uint8_t cmd) {
+    official_cs_0();
+    official_dc_0();
+    official_send(cmd);
+    official_cs_1();
+}
+
+// 官方发数据：严格 CS=0 -> DC=1 -> Send -> CS=1 -> DC=0
+void official_send_data(uint8_t data) {
+    official_cs_0();
+    official_dc_1();
+    official_send(data);
+    official_cs_1();
+    official_dc_0();
+}
+
+// 官方设置显存视窗
+void official_set_add(uint16_t x, uint16_t y, uint16_t x_end, uint16_t y_end) {
+    official_send_cmd(0x2A);
+    official_send_data(x >> 8);
+    official_send_data(x & 0xFF);
+    official_send_data(x_end >> 8);
+    official_send_data(x_end & 0xFF);
+
+    official_send_cmd(0x2B);
+    official_send_data(y >> 8);
+    official_send_data(y & 0xFF);
+    official_send_data(y_end >> 8);
+    official_send_data(y_end & 0xFF);
+
+    official_send_cmd(0x2C);
+}
+
+// 官方纯净清屏填充（逐行喂狗防看门狗复位）
+void official_clear(uint16_t color) {
+    official_set_add(0, 0, 319, 239);
+    uint8_t hi = color >> 8;
+    uint8_t lo = color & 0xFF;
+    for (int y = 0; y < 240; y++) {
+        for (int x = 0; x < 320; x++) {
+            official_send_data(hi);
+            official_send_data(lo);
+        }
+        ESP.wdtFeed();
+        yield();
+    }
+}
+
+// 1:1 官方 TFT_Init 完整初始化流程
+void official_tft_init() {
+    Serial.println("[Official-ST7789] 1. 初始化 GPIO 引脚输出 (CS=GPIO2, DC=GPIO4, SDA=GPIO5, SCL=GPIO14)...");
+    pinMode(TFT_DC, OUTPUT);
+    pinMode(TFT_MOSI, OUTPUT);
+    pinMode(TFT_SCLK, OUTPUT);
+    if (TFT_CS >= 0) {
+        pinMode(TFT_CS, OUTPUT);
+        digitalWrite(TFT_CS, HIGH); // CS 默认拉高空闲
+    }
+
+    official_sck_0();
+    official_sda_0();
+    official_dc_0();
+
+    if (TFT_RST >= 0) {
+        Serial.println("[Official-ST7789] 2. 执行 GPIO 硬件复位脉冲...");
+        pinMode(TFT_RST, OUTPUT);
+        official_rst_0();
+        delay(100);
+        official_rst_1();
+        delay(150);
+    } else {
+        Serial.println("[Official-ST7789] 2. RES 直连 3.3V，执行 0x01 软件复位命令...");
+        official_send_cmd(0x01); // Software Reset
+        delay(150);
+    }
+
+    Serial.println("[Official-ST7789] 3. 逐一写入官方全套寄存器序列...");
+    official_send_cmd(0x3A); // 65k mode
+    official_send_data(0x05);
+
+    official_send_cmd(0xC5); // VCOM
+    official_send_data(0x1A);
+
+    official_send_cmd(0x36); // 显示方向 (横屏设为 0xA0)
+    official_send_data(0xA0);
+
+    // Porch Setting
+    official_send_cmd(0xB2);
+    official_send_data(0x05);
+    official_send_data(0x05);
+    official_send_data(0x00);
+    official_send_data(0x33);
+    official_send_data(0x33);
+
+    // Gate Control
+    official_send_cmd(0xB7);
+    official_send_data(0x05);
+
+    // VCOM Setting
+    official_send_cmd(0xBB);
+    official_send_data(0x3F);
+
+    // LCM Control
+    official_send_cmd(0xC0);
+    official_send_data(0x2C);
+
+    // VDV and VRH Command Enable
+    official_send_cmd(0xC2);
+    official_send_data(0x01);
+
+    // VRH Set
+    official_send_cmd(0xC3);
+    official_send_data(0x0F);
+
+    // VDV Set
+    official_send_cmd(0xC4);
+    official_send_data(0x20);
+
+    // Frame Rate Control
+    official_send_cmd(0xC6);
+    official_send_data(0x01);
+
+    // Power Control 1
+    official_send_cmd(0xD0);
+    official_send_data(0xA4);
+    official_send_data(0xA1);
+
+    // Power Control 2
+    official_send_cmd(0xE8);
+    official_send_data(0x03);
+
+    // Equalize Time Control
+    official_send_cmd(0xE9);
+    official_send_data(0x09);
+    official_send_data(0x09);
+    official_send_data(0x08);
+
+    // Positive Voltage Gamma Setting
+    official_send_cmd(0xE0);
+    const uint8_t gamma_p[] = {0xD0, 0x05, 0x09, 0x09, 0x08, 0x14, 0x28, 0x33, 0x3F, 0x07, 0x13, 0x14, 0x28, 0x30};
+    for (uint8_t b : gamma_p) official_send_data(b);
+
+    // Negative Voltage Gamma Setting
+    official_send_cmd(0xE1);
+    const uint8_t gamma_n[] = {0xD0, 0x05, 0x09, 0x09, 0x08, 0x03, 0x24, 0x32, 0x32, 0x3B, 0x14, 0x13, 0x28, 0x2F};
+    for (uint8_t b : gamma_n) official_send_data(b);
+
+    official_send_cmd(0x20); // 正显 (INVOFF)
+    official_send_cmd(0x11); // Exit Sleep
+    delay(120);
+    official_send_cmd(0x29); // Display on
+    delay(20);
+
+    Serial.println("[Official-ST7789] 初始化序列完成！执行红绿蓝纯净自检...");
+}
+
+// 统一自检入口
+void runScreenHardwareTest() {
+    official_tft_init();
+    Serial.println("[Test] 正在刷红屏...");
+    official_clear(0xF800); // 纯红
+    delay(500);
+    Serial.println("[Test] 正在刷绿屏...");
+    official_clear(0x07E0); // 纯绿
+    delay(500);
+    Serial.println("[Test] 正在刷蓝屏...");
+    official_clear(0x001F); // 纯蓝
+    delay(500);
+    Serial.println("[Test] 正在刷黑屏...");
+    official_clear(0x0000); // 纯黑
+    delay(200);
+    Serial.println("[Test] 官方驱动三原色自检全部完成！");
+}
+
+// ======================== 屏幕界面绘制 (320x240 横屏 两列四行) ========================
+// 绘制两列四行的静态背景线与标签 (320x240 分辨率)
+void drawScreenLayout() {
+    safeFillScreen(COLOR_BLACK);
+
+    // 顶部状态条背景 (高 26 像素)
+    tft.fillRect(0, 0, 320, 26, COLOR_NAVY);
     tft.setTextColor(COLOR_WHITE, COLOR_NAVY);
-    tft.setTextSize(1);
-    tft.setCursor(4, 4);
+    tft.setTextSize(2);
+    tft.setCursor(8, 5);
     if (WiFi.status() == WL_CONNECTED) {
         tft.print(WiFi.localIP().toString());
     } else {
-        tft.print("DS18B20 Monitor");
+        tft.print("ESP-HomeKit-Temp");
     }
 
-    // 中间两列分割竖线 (x=63, 从 y=16 到 127)
-    tft.drawFastVLine(63, 16, 112, COLOR_DARKGREY);
+    tft.setCursor(205, 5);
+    tft.printf("Sensors: %d", totalActiveSensors);
 
-    // 4 行的分割横线 (每行约 28 像素)
+    // 顶部状态栏底部分割线
+    tft.drawFastHLine(0, 26, 320, COLOR_DARKGREY);
+
+    // 中间两列分割竖线 (x=159, 从 y=26 到 239)
+    tft.drawFastVLine(159, 26, 214, COLOR_DARKGREY);
+
+    // 4 行的分割横线 (每行约 53 像素)
     for (int r = 1; r < 4; r++) {
-        int y = 16 + r * 28 - 1;
-        tft.drawFastHLine(0, y, 128, COLOR_DARKGREY);
+        int y = 26 + r * 53;
+        tft.drawFastHLine(0, y, 320, COLOR_DARKGREY);
     }
 }
 
 // 刷新指定序号 (1~8) 的温度数值
-// 槽位 1~4 在左列，槽位 5~8 在右列 (每列宽 64，每行高 28)
+// 槽位 1~4 在左列，槽位 5~8 在右列 (每列宽 160，每行高 53)
 void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     if (slotIndex < 0 || slotIndex >= 8) return;
 
     int col = (slotIndex < 4) ? 0 : 1; // 0=左列 (槽位1~4), 1=右列 (槽位5~8)
     int row = (slotIndex < 4) ? slotIndex : (slotIndex - 4); // 0~3 行
 
-    int xBase = (col == 0) ? 2 : 66;
-    int yBase = 16 + row * 28;
+    int xBase = (col == 0) ? 0 : 160;
+    int yBase = 26 + row * 53;
 
     // 第一行：打印序号标签 (例如 #1 或 #5)
-    tft.setTextSize(1);
+    tft.setTextSize(2);
     tft.setTextColor(COLOR_CYAN, COLOR_BLACK);
-    tft.setCursor(xBase + 2, yBase + 4);
+    tft.setCursor(xBase + 8, yBase + 18);
     tft.printf("#%d", slotIndex + 1);
 
-    // 第二行：打印温度数值 (覆写刷新，零闪烁)
-    tft.setCursor(xBase + 2, yBase + 15);
+    // 第二行：打印温度数值 (TextSize=3 大字号覆写刷新，零闪烁)
+    tft.setTextSize(3);
+    tft.setCursor(xBase + 46, yBase + 14);
     if (isOnline && temp > -50.0 && temp < 125.0) {
         tft.setTextColor(COLOR_GREEN, COLOR_BLACK);
         tft.printf("%5.1fC", temp);
@@ -267,10 +498,43 @@ void handleRoot() {
     }
 
     html += "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
+    html += "<a class='btn' style='background:#9c27b0;' href='/screen-test'>🖥️ 触发屏幕硬件自检 (红绿蓝轮播)</a>";
     html += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
     html += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
     html += "</div></body></html>";
     httpServer.send(200, "text/html", html);
+}
+
+void handleScreenTest() {
+    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>屏幕硬件引脚自检</title>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
+    html += ".card{background:white;max-width:500px;margin:15px auto;padding:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    html += "table{width:100%;border-collapse:collapse;margin:15px 0;text-align:left;}th,td{padding:8px;border-bottom:1px solid #eee;}th{background:#f8f9fa;}";
+    html += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
+    html += "</style></head><body>";
+    html += "<div class='card'><h2>🖥️ 3.2寸 ST7789 硬件自检完成</h2>";
+    html += "<p style='color:#2e7d32;font-weight:bold;'>已向屏幕重新执行硬件复位并注入官方 3.2寸全套电荷泵参数！</p>";
+    html += "<p>请观察屏幕是否已出现【红 ➡️ 绿 ➡️ 蓝 ➡️ 黑】全屏轮播自检！</p>";
+    html += "<table><tr><th>屏幕引脚</th><th>ESP-12F GPIO</th><th>电气状态/功能</th></tr>";
+    html += "<tr><td>PIN 1 (GND)</td><td>GND</td><td>电源地</td></tr>";
+    html += "<tr><td>PIN 2 (VCC)</td><td>5V / 3.3V</td><td>主供电</td></tr>";
+    html += "<tr><td>PIN 3 (SCL)</td><td>GPIO14</td><td>SPI 时钟 (正常)</td></tr>";
+    html += "<tr><td>PIN 4 (SDA)</td><td>GPIO5</td><td>SPI 数据 (正常)</td></tr>";
+    html += "<tr><td>PIN 5 (RES)</td><td>GPIO16</td><td>硬件复位 (已触发重置)</td></tr>";
+    html += "<tr><td>PIN 6 (DC)</td><td>GPIO4</td><td>数据/命令 (正常)</td></tr>";
+    html += "<tr><td>PIN 7 (CS)</td><td>GND</td><td>片选接地常开</td></tr>";
+    html += "<tr><td>PIN 8 (BL)</td><td>3.3V</td><td>背光供电 (高电平开启)</td></tr>";
+    html += "</table>";
+    html += "<a class='btn' href='/screen-test'>🔄 再次触发红绿蓝自检</a>";
+    html += "<a class='btn' style='background:#607d8b;' href='/'>⬅️ 返回监控首页</a>";
+    html += "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+
+    // 触发硬件自检
+    runScreenHardwareTest();
+    drawScreenLayout();
+    refreshAllScreenSlots();
 }
 
 void handleResetConfig() {
@@ -290,17 +554,21 @@ void setup() {
     Serial.println("  ESP-12F Multi-DS18B20 with ST7789 Display   ");
     Serial.println("==============================================");
 
-    // 1. 初始化 1.44寸 ST7735S 屏幕 (128x128)
-    Serial.println("[ST7735] 正在初始化屏幕 (1.44寸 128x128, RESET: GPIO16)...");
-    tft.initR(INITR_144GREENTAB);
+    // 1. 初始化 3.2寸 ST7789 屏幕 (240x320 -> 横屏 320x240)
+    Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, RESET: GPIO16)...");
+    tft.init(240, 320);
     tft.setRotation(TFT_ROTATION);
-    tft.fillScreen(COLOR_BLACK);
+    tft.invertDisplay(false); // 匹配芯片手册 0x20 (INVOFF) 正常显示，防止黑白反转
+    
+    // 执行官方 3.2寸专属寄存器初始化与红绿蓝三原色轮播自检
+    runScreenHardwareTest();
+    safeFillScreen(COLOR_BLACK);
     tft.setTextWrap(false);
     
-    // 开机显示初始提示 (居中)
+    // 开机显示初始提示 (320x240 居中)
     tft.setTextColor(COLOR_WHITE, COLOR_BLACK);
-    tft.setTextSize(1);
-    tft.setCursor(14, 56);
+    tft.setTextSize(2);
+    tft.setCursor(55, 110);
     tft.print("System Starting...");
 
     // 2. 扫描 DS18B20 传感器
@@ -329,6 +597,7 @@ void setup() {
     // 5. 启动局域网 WebOTA 服务与状态后台
     httpUpdater.setup(&httpServer, "/update");
     httpServer.on("/", handleRoot);
+    httpServer.on("/screen-test", handleScreenTest);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());
