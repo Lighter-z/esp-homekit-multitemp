@@ -283,25 +283,7 @@ void official_tft_init() {
     official_send_cmd(0x29); // Display on
     delay(20);
 
-    Serial.println("[Official-ST7789] 初始化序列完成！执行红绿蓝纯净自检...");
-}
-
-// 统一自检入口
-void runScreenHardwareTest() {
-    official_tft_init();
-    Serial.println("[Test] 正在刷红屏...");
-    official_clear(0xF800); // 纯红
-    delay(500);
-    Serial.println("[Test] 正在刷绿屏...");
-    official_clear(0x07E0); // 纯绿
-    delay(500);
-    Serial.println("[Test] 正在刷蓝屏...");
-    official_clear(0x001F); // 纯蓝
-    delay(500);
-    Serial.println("[Test] 正在刷黑屏...");
-    official_clear(0x0000); // 纯黑
-    delay(200);
-    Serial.println("[Test] 官方驱动三原色自检全部完成！");
+    Serial.println("[Official-ST7789] 官方 3.2寸专属寄存器初始化完成！");
 }
 
 // ======================== 屏幕界面绘制 (320x240 横屏 两列四行) ========================
@@ -498,43 +480,10 @@ void handleRoot() {
     }
 
     html += "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
-    html += "<a class='btn' style='background:#9c27b0;' href='/screen-test'>🖥️ 触发屏幕硬件自检 (红绿蓝轮播)</a>";
     html += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
     html += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
     html += "</div></body></html>";
     httpServer.send(200, "text/html", html);
-}
-
-void handleScreenTest() {
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>屏幕硬件引脚自检</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
-    html += ".card{background:white;max-width:500px;margin:15px auto;padding:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "table{width:100%;border-collapse:collapse;margin:15px 0;text-align:left;}th,td{padding:8px;border-bottom:1px solid #eee;}th{background:#f8f9fa;}";
-    html += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
-    html += "</style></head><body>";
-    html += "<div class='card'><h2>🖥️ 3.2寸 ST7789 硬件自检完成</h2>";
-    html += "<p style='color:#2e7d32;font-weight:bold;'>已向屏幕重新执行硬件复位并注入官方 3.2寸全套电荷泵参数！</p>";
-    html += "<p>请观察屏幕是否已出现【红 ➡️ 绿 ➡️ 蓝 ➡️ 黑】全屏轮播自检！</p>";
-    html += "<table><tr><th>屏幕引脚</th><th>ESP-12F GPIO</th><th>电气状态/功能</th></tr>";
-    html += "<tr><td>PIN 1 (GND)</td><td>GND</td><td>电源地</td></tr>";
-    html += "<tr><td>PIN 2 (VCC)</td><td>5V / 3.3V</td><td>主供电</td></tr>";
-    html += "<tr><td>PIN 3 (SCL)</td><td>GPIO14</td><td>SPI 时钟 (正常)</td></tr>";
-    html += "<tr><td>PIN 4 (SDA)</td><td>GPIO5</td><td>SPI 数据 (正常)</td></tr>";
-    html += "<tr><td>PIN 5 (RES)</td><td>GPIO16</td><td>硬件复位 (已触发重置)</td></tr>";
-    html += "<tr><td>PIN 6 (DC)</td><td>GPIO4</td><td>数据/命令 (正常)</td></tr>";
-    html += "<tr><td>PIN 7 (CS)</td><td>GND</td><td>片选接地常开</td></tr>";
-    html += "<tr><td>PIN 8 (BL)</td><td>3.3V</td><td>背光供电 (高电平开启)</td></tr>";
-    html += "</table>";
-    html += "<a class='btn' href='/screen-test'>🔄 再次触发红绿蓝自检</a>";
-    html += "<a class='btn' style='background:#607d8b;' href='/'>⬅️ 返回监控首页</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
-
-    // 触发硬件自检
-    runScreenHardwareTest();
-    drawScreenLayout();
-    refreshAllScreenSlots();
 }
 
 void handleResetConfig() {
@@ -555,13 +504,13 @@ void setup() {
     Serial.println("==============================================");
 
     // 1. 初始化 3.2寸 ST7789 屏幕 (240x320 -> 横屏 320x240)
-    Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, RESET: GPIO16)...");
+    Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, CS: GPIO2)...");
     tft.init(240, 320);
     tft.setRotation(TFT_ROTATION);
     tft.invertDisplay(false); // 匹配芯片手册 0x20 (INVOFF) 正常显示，防止黑白反转
     
-    // 执行官方 3.2寸专属寄存器初始化与红绿蓝三原色轮播自检
-    runScreenHardwareTest();
+    // 执行官方 3.2寸专属寄存器初始化并进入黑屏
+    official_tft_init();
     safeFillScreen(COLOR_BLACK);
     tft.setTextWrap(false);
     
@@ -597,7 +546,6 @@ void setup() {
     // 5. 启动局域网 WebOTA 服务与状态后台
     httpUpdater.setup(&httpServer, "/update");
     httpServer.on("/", handleRoot);
-    httpServer.on("/screen-test", handleScreenTest);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());
