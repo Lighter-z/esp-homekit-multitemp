@@ -21,7 +21,7 @@ const int TFT_DC         = 4;  // GPIO4:  屏幕 DC (命令/数据选择, 板载
 const int TFT_MOSI       = 5;  // GPIO5:  屏幕 SDA (SPI 数据输入, 板载丝印 D1)
 const int TFT_SCLK       = 14; // GPIO14: 屏幕 SCL (SPI 时钟, 板载丝印 D5)
 const int TFT_RST        = -1; // 屏幕 RES: 硬件已直连 3.3V (不使用 GPIO，改用软件复位 0x01)
-const int TFT_CS         = 2;  // GPIO2:  屏幕 CS (片选控制, 板载丝印 D4 / 蓝灯引脚)
+const int TFT_CS         = 0;  // GPIO0:  屏幕 CS (片选控制, 板载丝印 D3)
 
 // 屏幕旋转方向配置: 1=横屏标准方向, 3=横屏反向(旋转180°), 0/2=竖屏
 #define TFT_ROTATION     1
@@ -180,7 +180,7 @@ void official_clear(uint16_t color) {
 
 // 1:1 官方 TFT_Init 完整初始化流程
 void official_tft_init() {
-    Serial.println("[Official-ST7789] 1. 初始化 GPIO 引脚输出 (CS=GPIO2, DC=GPIO4, SDA=GPIO5, SCL=GPIO14)...");
+    Serial.printf("[Official-ST7789] 1. 初始化 GPIO 输出 (CS=GPIO%d, DC=GPIO%d, SDA=GPIO%d, SCL=GPIO%d)...\n", TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK);
     pinMode(TFT_DC, OUTPUT);
     pinMode(TFT_MOSI, OUTPUT);
     pinMode(TFT_SCLK, OUTPUT);
@@ -504,7 +504,7 @@ void setup() {
     Serial.println("==============================================");
 
     // 1. 初始化 3.2寸 ST7789 屏幕 (240x320 -> 横屏 320x240)
-    Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, CS: GPIO2)...");
+    Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, CS: GPIO0/D3)...");
     tft.init(240, 320);
     tft.setRotation(TFT_ROTATION);
     tft.invertDisplay(false); // 匹配芯片手册 0x20 (INVOFF) 正常显示，防止黑白反转
