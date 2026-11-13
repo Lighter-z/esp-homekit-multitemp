@@ -10,6 +10,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <arduino_homekit_server.h>
+#include <LittleFS.h>
 
 // ======================== 硬件引脚分配 ========================
 // 1. DS18B20 单总线引脚
@@ -55,7 +56,9 @@ struct SensorMetadata {
     uint8_t pin;             // 12 或 13
     uint8_t indexOnBus;      // 在该引脚总线上的内部索引
     DeviceAddress address;   // 64 位全球唯一 ROM 芯片硬件地址
-    float currentTemp;       // 最近一次读取的有效温度 (摄氏度)
+    float rawTemp;           // 最近一次读取的有效原始温度 (摄氏度)
+    float currentTemp;       // 加上 offset 后的有效最终温度 (摄氏度)
+    float offset;            // 独立校准偏差补偿 (支持正负数，默认 0.0)
     char name[32];           // 探头展示名称
 };
 
@@ -76,6 +79,53 @@ String formatDeviceAddress(DeviceAddress addr) {
     }
     str.toUpperCase();
     return str;
+}
+
+// ======================== 探头独立温度偏差校准存储 (LittleFS 掉电持久化) ========================
+void loadSensorOffsets() {
+    if (!LittleFS.begin()) {
+        Serial.println("[FS] 挂载 LittleFS 失败，正在格式化...");
+        LittleFS.format();
+        LittleFS.begin();
+    }
+    File f = LittleFS.open("/offsets.txt", "r");
+    if (!f) {
+        Serial.println("[Calib] 未找到校准文件 /offsets.txt，所有探头使用默认偏差 0.0 ℃");
+        return;
+    }
+    Serial.println("[Calib] 正在加载探头校准配置文件...");
+    while (f.available()) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (line.length() < 10) continue;
+        int sep = line.indexOf(' ');
+        if (sep > 0) {
+            String rom = line.substring(0, sep);
+            rom.trim();
+            rom.toUpperCase();
+            float offset = line.substring(sep + 1).toFloat();
+            for (int i = 0; i < totalActiveSensors; i++) {
+                if (formatDeviceAddress(activeSensors[i].address) == rom) {
+                    activeSensors[i].offset = offset;
+                    Serial.printf("  -> [Calib] 探头 %d (%s) 成功匹配设定偏差: %+.1f ℃\n", i + 1, rom.c_str(), offset);
+                }
+            }
+        }
+    }
+    f.close();
+}
+
+void saveSensorOffsets() {
+    File f = LittleFS.open("/offsets.txt", "w");
+    if (!f) {
+        Serial.println("[Calib] 打开 /offsets.txt 写入失败！");
+        return;
+    }
+    for (int i = 0; i < totalActiveSensors; i++) {
+        f.printf("%s %.2f\n", formatDeviceAddress(activeSensors[i].address).c_str(), activeSensors[i].offset);
+    }
+    f.close();
+    Serial.println("[Calib] 探头温度偏差校准值已成功写入 LittleFS 保存！");
 }
 
 // ======================== 屏幕颜色常量与 3.2寸专属电荷泵配置 ========================
@@ -389,7 +439,9 @@ void scanAndRegisterSensors() {
         s.indexOnBus = i;
         ds12.getAddress(s.address, i);
         ds12.setResolution(s.address, 11); // 11位精度 (0.125°C分辨率)
+        s.rawTemp = 0.0;
         s.currentTemp = 0.0;
+        s.offset = 0.0;
         snprintf(s.name, sizeof(s.name), "温度 %d (IO12)", totalActiveSensors + 1);
         Serial.printf("  -> 探头 %d [GPIO12] ROM: %s\n", totalActiveSensors + 1, formatDeviceAddress(s.address).c_str());
         totalActiveSensors++;
@@ -402,13 +454,18 @@ void scanAndRegisterSensors() {
         s.indexOnBus = i;
         ds13.getAddress(s.address, i);
         ds13.setResolution(s.address, 11);
+        s.rawTemp = 0.0;
         s.currentTemp = 0.0;
+        s.offset = 0.0;
         snprintf(s.name, sizeof(s.name), "温度 %d (IO13)", totalActiveSensors + 1);
         Serial.printf("  -> 探头 %d [GPIO13] ROM: %s\n", totalActiveSensors + 1, formatDeviceAddress(s.address).c_str());
         totalActiveSensors++;
     }
 
     Serial.printf("[DS18B20] 扫描完成！共计有效注册传感器: %d 个\n", totalActiveSensors);
+
+    // 从 LittleFS 加载与芯片 ROM 绑定的历史校准偏差值
+    loadSensorOffsets();
 
     // 动态组装 HomeKit 服务树：检测到几个就暴露几个
     init_homekit_temperature_services(totalActiveSensors);
@@ -435,14 +492,16 @@ void readAndNotifyTemperatures() {
 
     for (int i = 0; i < totalActiveSensors; i++) {
         SensorMetadata &s = activeSensors[i];
-        float t = (s.pin == 12) ? ds12.getTempC(s.address) : ds13.getTempC(s.address);
+        float raw_t = (s.pin == 12) ? ds12.getTempC(s.address) : ds13.getTempC(s.address);
 
-        if (t > -50.0 && t < 125.0 && t != 85.0) {
-            s.currentTemp = t;
-            cha_temps[i]->value.float_value = t;
+        if (raw_t > -50.0 && raw_t < 125.0 && raw_t != 85.0) {
+            s.rawTemp = raw_t;
+            float final_t = raw_t + s.offset;
+            s.currentTemp = final_t;
+            cha_temps[i]->value.float_value = final_t;
             homekit_characteristic_notify(cha_temps[i], cha_temps[i]->value);
-            updateScreenSlot(i, t, true);
-            Serial.printf("[Temp] %s: %.2f °C\n", s.name, t);
+            updateScreenSlot(i, final_t, true);
+            Serial.printf("[Temp] %s: 原始 %.2f °C, 偏差 %+.1f °C -> 呈现 %.2f °C\n", s.name, raw_t, s.offset, final_t);
         } else {
             updateScreenSlot(i, 0.0, false);
             Serial.printf("[Temp Warning] %s 读取异常\n", s.name);
@@ -459,7 +518,6 @@ void readAndNotifyTemperatures() {
 void handleRoot() {
     String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪</title>";
     html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<meta http-equiv='refresh' content='4'>";
     html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
     html += ".card{background:white;max-width:500px;margin:15px auto;padding:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
     html += "h1{font-size:20px;color:#222;margin-bottom:5px;}p.sub{color:#888;font-size:13px;margin-top:0;}";
@@ -468,7 +526,9 @@ void handleRoot() {
     html += ".sensor-temp{float:right;font-size:22px;font-weight:bold;color:#007aff;}";
     html += ".sensor-addr{font-size:12px;color:#999;font-family:monospace;margin-top:4px;}";
     html += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
-    html += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}</style></head><body>";
+    html += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}</style>";
+    html += "<script>setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},5000);</script>";
+    html += "</head><body>";
     
     html += "<div class='card'><h1>🌡️ DS18B20 温度监测器</h1>";
     html += "<p class='sub'>在线探头总数: <b>" + String(totalActiveSensors) + "</b> 个 | IP: " + WiFi.localIP().toString() + "</p>";
@@ -486,17 +546,82 @@ void handleRoot() {
     } else {
         for (int i = 0; i < totalActiveSensors; i++) {
             SensorMetadata &s = activeSensors[i];
+            char offsetStr[16];
+            snprintf(offsetStr, sizeof(offsetStr), "%+.1f", s.offset);
             html += "<div class='sensor-box'>";
+            html += "<div style='float:right;text-align:right;'>";
             html += "<span class='sensor-temp'>" + String(s.currentTemp, 1) + " ℃</span>";
+            html += "<div style='font-size:12px;color:#888;margin-top:2px;'>原始: " + String(s.rawTemp, 1) + " ℃ (偏差: " + String(offsetStr) + " ℃)</div>";
+            html += "</div>";
             html += "<div class='sensor-name'>[" + String(i + 1) + "] " + String(s.name) + "</div>";
             html += "<div class='sensor-addr'>ROM: " + formatDeviceAddress(s.address) + "</div>";
             html += "</div>";
         }
+
+        // 独立正负温度偏差校准表单卡片
+        html += "<div style='background:#fdfaf2;border:1.5px solid #ff9500;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
+        html += "<div style='font-size:14px;font-weight:bold;color:#ff9500;margin-bottom:8px;'>⚖️ 探头温度偏差校准 (支持正负数)</div>";
+        html += "<form method='POST' action='/calibrate'>";
+        html += "<table style='width:100%;border-collapse:collapse;font-size:13px;'>";
+        html += "<tr style='border-bottom:1px solid #eee;color:#888;height:28px;'><th>探头</th><th>原始温度</th><th>设定偏差(℃)</th></tr>";
+        for (int i = 0; i < totalActiveSensors; i++) {
+            SensorMetadata &s = activeSensors[i];
+            char offsetVal[16];
+            snprintf(offsetVal, sizeof(offsetVal), "%.1f", s.offset);
+            html += "<tr style='border-bottom:1px solid #f2f2f2;height:38px;'>";
+            html += "<td><b>[" + String(i + 1) + "]</b> " + String(s.name) + "</td>";
+            html += "<td>" + String(s.rawTemp, 1) + " ℃</td>";
+            html += "<td><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' style='width:75px;padding:4px 6px;border:1px solid #ccc;border-radius:4px;text-align:center;'> ℃</td>";
+            html += "</tr>";
+        }
+        html += "</table>";
+        html += "<button type='submit' class='btn' style='background:#ff9500;width:100%;margin-top:12px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存校准偏差并即刻生效 (掉电保存)</button>";
+        html += "<div style='font-size:11px;color:#999;margin-top:6px;text-align:center;'>💡 偏高填负数(如 -1.5)，偏低填正数(如 +3.6)，自动与 64位 ROM 永久绑定</div>";
+        html += "</form>";
+        html += "</div>";
     }
 
     html += "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
     html += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
     html += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
+    html += "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+}
+
+// 接收并保存探头偏差校准值
+void handleCalibrate() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    for (int i = 0; i < totalActiveSensors; i++) {
+        String paramName = "offset_" + String(i);
+        if (httpServer.hasArg(paramName)) {
+            float val = httpServer.arg(paramName).toFloat();
+            if (val >= -30.0 && val <= 30.0) {
+                activeSensors[i].offset = val;
+                Serial.printf("[Calib] 收到探头 %d (%s) 设定偏差: %+.1f ℃\n", i + 1, activeSensors[i].name, val);
+            }
+        }
+    }
+
+    // 永久写入 LittleFS Flash 文件系统
+    saveSensorOffsets();
+
+    // 立即刷新一次温度与界面
+    readAndNotifyTemperatures();
+
+    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>保存成功</title>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += "<meta http-equiv='refresh' content='2;url=/'>";
+    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
+    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    html += "h2{color:#34c759;margin-bottom:10px;}</style></head><body>";
+    html += "<div class='card'><h2>✅ 校准值已成功保存！</h2>";
+    html += "<p>探头偏差补偿已永久存入 Flash，并已即刻同步至 3.2寸大屏与 Apple HomeKit。</p>";
+    html += "<p style='color:#888;font-size:13px;'>2 秒后自动返回首页...</p>";
+    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
     html += "</div></body></html>";
     httpServer.send(200, "text/html", html);
 }
@@ -584,6 +709,7 @@ void setup() {
     // 5. 启动局域网 WebOTA 服务与状态后台
     httpUpdater.setup(&httpServer, "/update");
     httpServer.on("/", handleRoot);
+    httpServer.on("/calibrate", handleCalibrate);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());
