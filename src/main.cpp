@@ -352,14 +352,14 @@ void drawScreenLayout() {
     tft.fillRect(0, 0, 320, 26, COLOR_NAVY);
     tft.setTextColor(COLOR_WHITE, COLOR_NAVY);
     tft.setTextSize(2);
-    tft.setCursor(8, 5);
+    tft.setCursor(6, 5);
     if (WiFi.status() == WL_CONNECTED) {
         tft.print(WiFi.localIP().toString());
     } else {
         tft.print("ESP-HomeKit-Temp");
     }
 
-    tft.setCursor(205, 5);
+    tft.setCursor(185, 5);
     tft.printf("Sensors: %d", totalActiveSensors);
 
     // 顶部状态栏底部分割线
