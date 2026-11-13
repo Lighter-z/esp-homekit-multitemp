@@ -52,11 +52,15 @@ homekit_characteristic_t *cha_names[8] = {
     &cha_name_4, &cha_name_5, &cha_name_6, &cha_name_7
 };
 
+// 配件基础特征对象（改为变量以便动态根据芯片 ID 命名）
+homekit_characteristic_t cha_acc_name = HOMEKIT_CHARACTERISTIC_(NAME, "温度监测器");
+homekit_characteristic_t cha_acc_serial = HOMEKIT_CHARACTERISTIC_(SERIAL_NUMBER, "ESP12F-TEMP-01");
+
 // 配件基本信息服务
 homekit_service_t service_info = HOMEKIT_SERVICE_(ACCESSORY_INFORMATION, .characteristics=(homekit_characteristic_t*[]) {
-    HOMEKIT_CHARACTERISTIC(NAME, "温度监测器"),
+    &cha_acc_name,
     HOMEKIT_CHARACTERISTIC(MANUFACTURER, "ZM DIY"),
-    HOMEKIT_CHARACTERISTIC(SERIAL_NUMBER, "ESP12F-TEMP-01"),
+    &cha_acc_serial,
     HOMEKIT_CHARACTERISTIC(MODEL, "ESP-12F-TEMP"),
     HOMEKIT_CHARACTERISTIC(FIRMWARE_REVISION, "1.0.0"),
     HOMEKIT_CHARACTERISTIC(IDENTIFY, my_accessory_identify),
@@ -112,5 +116,20 @@ void set_homekit_sensor_name(int index, const char *name) {
     if (index >= 0 && index < 8) {
         cha_names[index]->value.format = homekit_format_string;
         cha_names[index]->value.string_value = (char*)name;
+    }
+}
+
+// 动态设置主配件标识（设备名称、序列号、专属配对码）
+void set_homekit_device_identity(const char *name, const char *serial, const char *password) {
+    if (name) {
+        cha_acc_name.value.format = homekit_format_string;
+        cha_acc_name.value.string_value = (char*)name;
+    }
+    if (serial) {
+        cha_acc_serial.value.format = homekit_format_string;
+        cha_acc_serial.value.string_value = (char*)serial;
+    }
+    if (password) {
+        config.password = password;
     }
 }

@@ -35,6 +35,13 @@ extern "C" homekit_characteristic_t *cha_temps[8];
 extern "C" homekit_characteristic_t *cha_names[8];
 extern "C" void init_homekit_temperature_services(int count);
 extern "C" void set_homekit_sensor_name(int index, const char *name);
+extern "C" void set_homekit_device_identity(const char *name, const char *serial, const char *password);
+
+// 芯片专属全球唯一属性（自动根据硬件 Chip ID 计算）
+char deviceChipHex[12] = "000000";
+char deviceHomeKitPassword[16] = "021-82-017";
+char deviceAccessoryName[32] = "温度监测器";
+char deviceSerialNumber[32] = "ESP12F-TEMP-01";
 
 // 实例化 OneWire 与 DallasTemperature
 OneWire oneWire12(PIN_ONEWIRE_12);
@@ -466,6 +473,14 @@ void handleRoot() {
     html += "<div class='card'><h1>🌡️ DS18B20 温度监测器</h1>";
     html += "<p class='sub'>在线探头总数: <b>" + String(totalActiveSensors) + "</b> 个 | IP: " + WiFi.localIP().toString() + "</p>";
 
+    // 醒目的 Apple HomeKit 专属配对码展示卡片
+    html += "<div style='background:#fef5f7;border:1.5px solid #ff2d55;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>";
+    html += "<div style='font-size:13px;font-weight:bold;color:#ff2d55;'>🍎 Apple HomeKit 专属设备配对码</div>";
+    html += "<div style='font-size:28px;font-weight:bold;color:#1c1c1e;letter-spacing:3px;margin:6px 0;font-family:monospace;'>" + String(deviceHomeKitPassword) + "</div>";
+    html += "<div style='font-size:12px;color:#555;'>配件名称: <b>" + String(deviceAccessoryName) + "</b> | 硬件 ChipID: <b>0x" + String(deviceChipHex) + "</b></div>";
+    html += "<div style='font-size:11px;color:#888;margin-top:4px;'>打开 iPhone/iPad【家庭】App ➡️ 添加配件 ➡️ 更多选项 ➡️ 输入此码即可配对</div>";
+    html += "</div>";
+
     if (totalActiveSensors == 0) {
         html += "<div class='sensor-box' style='color:#e67e22;'>⚠️ 当前未检测到任何 DS18B20 探头，请检查 GPIO12/13 接线与 4.7kΩ 上拉电阻！</div>";
     } else {
@@ -503,6 +518,27 @@ void setup() {
     Serial.println("  ESP-12F Multi-DS18B20 with ST7789 Display   ");
     Serial.println("==============================================");
 
+    // 0. 读取芯片全球唯一硬件 ChipID 并生成专属 HomeKit 配对码与身份
+    uint32_t chipId = ESP.getChipId();
+    snprintf(deviceChipHex, sizeof(deviceChipHex), "%06X", chipId);
+    
+    // 黄金分割乘法散列计算唯一、确定且符合 Apple 规范的 8 位 HomeKit 密码 (DDD-DD-DDD 格式)
+    uint32_t val = (uint32_t)(((uint64_t)chipId * 2654435761ULL + 1234567ULL) % 90000000ULL + 10000000ULL);
+    if (val == 12345678 || val == 87654321 || val == 11111111 || val == 22222222) {
+        val += 111;
+    }
+    snprintf(deviceHomeKitPassword, sizeof(deviceHomeKitPassword), "%03u-%02u-%03u", 
+             val / 100000, (val / 1000) % 100, val % 1000);
+
+    snprintf(deviceAccessoryName, sizeof(deviceAccessoryName), "温度监测器-%04X", chipId & 0xFFFF);
+    snprintf(deviceSerialNumber, sizeof(deviceSerialNumber), "ESP12F-%04X", chipId & 0xFFFF);
+
+    set_homekit_device_identity(deviceAccessoryName, deviceSerialNumber, deviceHomeKitPassword);
+
+    Serial.printf("[Identity] 芯片唯一 ChipID: 0x%s\n", deviceChipHex);
+    Serial.printf("[HomeKit] 本机专属配件名称: %s\n", deviceAccessoryName);
+    Serial.printf("[HomeKit] 本机专属配对码:   %s\n", deviceHomeKitPassword);
+
     // 1. 初始化 3.2寸 ST7789 屏幕 (240x320 -> 横屏 320x240)
     Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, CS: GPIO0/D3)...");
     tft.init(240, 320);
@@ -531,8 +567,10 @@ void setup() {
     WiFiManager wifiManager;
     wifiManager.setConfigPortalTimeout(180);
     
-    Serial.println("[WiFi] 正在连接已保存的 Wi-Fi...");
-    if (!wifiManager.autoConnect("ESP-HomeKit-Temp")) {
+    char apName[32];
+    snprintf(apName, sizeof(apName), "ESP-HomeKit-%04X", chipId & 0xFFFF);
+    Serial.printf("[WiFi] 正在连接已保存的 Wi-Fi (备用配网 AP: %s)...\n", apName);
+    if (!wifiManager.autoConnect(apName)) {
         Serial.println("[WiFi] 配网超时或失败，正在重启...");
         delay(2000);
         ESP.restart();
