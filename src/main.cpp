@@ -654,15 +654,22 @@ void handleRoot() {
     String chunk = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪</title>";
     chunk += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
     chunk += "<style>";
-    chunk += "body{font-family:Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
+    chunk += "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
     chunk += ".card{background:white;max-width:500px;margin:15px auto;padding:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
     chunk += "h1{font-size:20px;color:#222;margin-bottom:5px;}p.sub{color:#888;font-size:13px;margin-top:0;}";
-    chunk += ".sbox{background:#f8f9fa;border:1px solid #e9ecef;border-radius:8px;padding:10px 12px;margin:10px 0;text-align:left;}";
-    chunk += ".sname{font-weight:bold;color:#333;font-size:15px;}.stemp{float:right;font-size:20px;font-weight:bold;}";
-    chunk += ".saddr{font-size:11px;color:#999;font-family:monospace;margin-top:4px;}";
+    chunk += ".sbox{background:#f8f9fa;border:1.5px solid #e9ecef;border-radius:10px;padding:12px 14px;margin:10px 0;display:flex;justify-content:space-between;align-items:center;text-align:left;}";
+    chunk += ".sbox.alert{background:#fff5f5;border-color:#ff3b30;}";
+    chunk += ".sb-left{flex:1;min-width:0;padding-right:8px;}";
+    chunk += ".sname{font-weight:bold;color:#333;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}";
+    chunk += ".saddr{font-size:11px;color:#999;font-family:monospace;margin:2px 0;}";
+    chunk += ".sdetail{font-size:11px;color:#666;white-space:nowrap;}";
+    chunk += ".sb-right{text-align:right;flex-shrink:0;}";
+    chunk += ".stemp{font-size:22px;font-weight:bold;line-height:1.1;}";
+    chunk += ".srange{font-size:11px;color:#666;margin-top:3px;white-space:nowrap;}";
+    chunk += ".badge-alert{display:inline-block;background:#ff3b30;color:#fff;font-size:10px;font-weight:bold;padding:1px 4px;border-radius:4px;margin-left:4px;vertical-align:middle;}";
     chunk += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
     chunk += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}";
-    chunk += ".tin{padding:3px;border:1px solid #ccc;border-radius:4px;text-align:center;}";
+    chunk += ".tin{padding:4px 2px;border:1px solid #ccc;border-radius:4px;text-align:center;}";
     chunk += "</style>";
     chunk += "<script>";
     chunk += "var upSec=" + String(millis() / 1000) + ";";
@@ -701,15 +708,20 @@ void handleRoot() {
             char offsetStr[16];
             snprintf(offsetStr, sizeof(offsetStr), "%+.1f", s.offset);
             bool isAlert = (s.currentTemp < s.minTemp || s.currentTemp > s.maxTemp);
-            chunk = "<div class='sbox'>";
-            chunk += "<div style='float:right;text-align:right;'>";
-            chunk += "<span class='stemp' style='color:" + String(isAlert ? "#ff3b30" : "#007aff") + ";'>" + String(s.currentTemp, 1) + " ℃" + (isAlert ? " ⚠️" : "") + "</span>";
-            chunk += "<div style='font-size:12px;color:#888;margin-top:2px;'>原始: " + String(s.rawTemp, 1) + " ℃ (偏差: " + String(offsetStr) + " ℃)</div>";
-            chunk += "<div style='font-size:11px;color:#666;margin-top:2px;'>报警区间: <b>" + String(s.minTemp, 1) + " ~ " + String(s.maxTemp, 1) + " ℃</b></div>";
-            chunk += "</div>";
+            chunk = "<div class='sbox" + String(isAlert ? " alert" : "") + "'>";
+            chunk += "<div class='sb-left'>";
             chunk += "<div class='sname'>[" + String(i + 1) + "] " + String(s.name) + "</div>";
             chunk += "<div class='saddr'>ROM: " + formatDeviceAddress(s.address) + "</div>";
+            chunk += "<div class='sdetail'>原始: " + String(s.rawTemp, 1) + " ℃ (偏差: " + String(offsetStr) + " ℃)</div>";
             chunk += "</div>";
+            chunk += "<div class='sb-right'>";
+            chunk += "<div><span class='stemp' style='color:" + String(isAlert ? "#ff3b30" : "#007aff") + ";'>" + String(s.currentTemp, 1) + " ℃</span>";
+            if (isAlert) {
+                chunk += "<span class='badge-alert'>⚠️报警</span>";
+            }
+            chunk += "</div>";
+            chunk += "<div class='srange'>阈值: <b>" + String(s.minTemp, 1) + " ~ " + String(s.maxTemp, 1) + " ℃</b></div>";
+            chunk += "</div></div>";
             httpServer.sendContent(chunk);
         }
 
@@ -717,7 +729,8 @@ void handleRoot() {
         chunk = "<div style='background:#fdfaf2;border:1.5px solid #ff9500;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
         chunk += "<div style='font-size:14px;font-weight:bold;color:#ff9500;margin-bottom:8px;'>⚙️ 探头参数配置 (偏差补偿 & 报警温控阈值)</div>";
         chunk += "<form method='POST' action='/calibrate'>";
-        chunk += "<table style='width:100%;border-collapse:collapse;font-size:12px;'>";
+        chunk += "<div style='overflow-x:auto;'>";
+        chunk += "<table style='width:100%;border-collapse:collapse;font-size:12px;min-width:320px;'>";
         chunk += "<tr style='border-bottom:1px solid #eee;color:#888;height:28px;'>";
         chunk += "<th>探头</th><th>实时</th><th>偏差(℃)</th><th>下限(℃)</th><th>上限(℃)</th></tr>";
         httpServer.sendContent(chunk);
@@ -733,7 +746,7 @@ void handleRoot() {
 
             chunk = "<tr style='border-bottom:1px solid #f2f2f2;height:38px;'>";
             chunk += "<td style='white-space:nowrap;'><b>[" + String(i + 1) + "]</b></td>";
-            chunk += "<td style='text-align:center;'><span style='" + tempColor + "'>" + String(s.currentTemp, 1) + (isAlert ? "⚠️" : "") + "</span></td>";
+            chunk += "<td style='text-align:center;'><span style='" + tempColor + "'>" + String(s.currentTemp, 1) + "</span>" + (isAlert ? "<span style='color:#ff3b30;font-size:10px;margin-left:2px;'>⚠️</span>" : "") + "</td>";
             chunk += "<td style='text-align:center;'><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' class='tin' style='width:52px;'></td>";
             chunk += "<td style='text-align:center;'><input type='number' step='0.5' min='-40.0' max='120.0' name='min_" + String(i) + "' value='" + String(minVal) + "' class='tin' style='width:48px;'></td>";
             chunk += "<td style='text-align:center;'><input type='number' step='0.5' min='-40.0' max='120.0' name='max_" + String(i) + "' value='" + String(maxVal) + "' class='tin' style='width:48px;'></td>";
@@ -741,7 +754,7 @@ void handleRoot() {
             httpServer.sendContent(chunk);
         }
 
-        chunk = "</table>";
+        chunk = "</table></div>";
         chunk += "<button type='submit' class='btn' style='background:#ff9500;width:100%;margin-top:12px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存探头偏差与温控阈值 (掉电保存)</button>";
         chunk += "<div style='font-size:11px;color:#666;margin-top:8px;line-height:1.5;'>";
         chunk += "💡 <b>3.2寸屏幕变色规则说明</b>：<br>";
