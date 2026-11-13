@@ -65,6 +65,9 @@ struct SensorMetadata {
 SensorMetadata activeSensors[8];
 int totalActiveSensors = 0;
 
+// 温度采集与上报周期 (毫秒)，默认 4000ms (可通过网页端自由设置并在 LittleFS 中保存)
+unsigned long tempReportIntervalMs = 4000;
+
 // Web 服务器与本地 WebOTA
 ESP8266WebServer httpServer(80);
 ESP8266HTTPUpdateServer httpUpdater;
@@ -126,6 +129,37 @@ void saveSensorOffsets() {
     }
     f.close();
     Serial.println("[Calib] 探头温度偏差校准值已成功写入 LittleFS 保存！");
+}
+
+// ======================== 全局采集与上报周期配置存储 (LittleFS 掉电持久化) ========================
+void loadGlobalConfig() {
+    if (!LittleFS.begin()) {
+        LittleFS.begin();
+    }
+    File f = LittleFS.open("/config.txt", "r");
+    if (f) {
+        String valStr = f.readStringUntil('\n');
+        valStr.trim();
+        long val = valStr.toInt();
+        if (val >= 1000 && val <= 60000) {
+            tempReportIntervalMs = val;
+            Serial.printf("[Config] 成功从 LittleFS 加载采集上报周期: %lu ms\n", tempReportIntervalMs);
+        }
+        f.close();
+    } else {
+        Serial.printf("[Config] 未找到 /config.txt，使用默认采集上报周期: %lu ms\n", tempReportIntervalMs);
+    }
+}
+
+void saveGlobalConfig() {
+    File f = LittleFS.open("/config.txt", "w");
+    if (!f) {
+        Serial.println("[Config] 打开 /config.txt 写入失败！");
+        return;
+    }
+    f.printf("%lu\n", tempReportIntervalMs);
+    f.close();
+    Serial.printf("[Config] 采集上报周期已成功写入 LittleFS: %lu ms\n", tempReportIntervalMs);
 }
 
 // ======================== 屏幕颜色常量与 3.2寸专属电荷泵配置 ========================
@@ -527,7 +561,7 @@ void handleRoot() {
     html += ".sensor-addr{font-size:12px;color:#999;font-family:monospace;margin-top:4px;}";
     html += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
     html += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}</style>";
-    html += "<script>setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},5000);</script>";
+    html += "<script>var rInt=" + String(tempReportIntervalMs) + ";setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},Math.max(3000,rInt));</script>";
     html += "</head><body>";
     
     html += "<div class='card'><h1>🌡️ DS18B20 温度监测器</h1>";
@@ -581,9 +615,63 @@ void handleRoot() {
         html += "</div>";
     }
 
+    // 全局温度采集与上报周期设置卡片
+    html += "<div style='background:#f0f8ff;border:1.5px solid #007aff;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
+    html += "<div style='font-size:14px;font-weight:bold;color:#007aff;margin-bottom:8px;'>⏱️ 温度采集与上报周期设置</div>";
+    html += "<form method='POST' action='/set-interval'>";
+    html += "<div style='display:flex;justify-content:space-between;align-items:center;margin:10px 0;'>";
+    html += "<span style='font-size:13px;color:#333;'>当前上报周期:</span>";
+    html += "<div>";
+    html += "<input type='number' name='interval' min='1000' max='60000' step='500' value='" + String(tempReportIntervalMs) + "' style='width:95px;padding:5px 8px;border:1px solid #ccc;border-radius:4px;text-align:center;font-weight:bold;font-size:14px;'>";
+    html += "<span style='font-size:13px;color:#666;'> ms</span>";
+    html += "</div>";
+    html += "</div>";
+    html += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存周期并即刻生效 (掉电保存)</button>";
+    html += "<div style='font-size:11px;color:#555;margin-top:10px;line-height:1.6;background:#e8f2fc;padding:8px;border-radius:6px;'>";
+    html += "<b>📌 限制条件与设置建议：</b><br>";
+    html += "• <b>下限限制</b>：不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片频繁转换自发热，测温严重失准！<br>";
+    html += "• <b>上限限制</b>：不得超过 <b>60000 ms (60秒)</b>。周期过长会导致手机端家庭 App 和屏幕数值响应迟缓。<br>";
+    html += "• <b>推荐范围</b>：建议设置在 <b>3000 ms ~ 10000 ms (3秒 ~ 10秒)</b> 之间（兼顾灵敏度、超低功耗与零发热）。";
+    html += "</div>";
+    html += "</form>";
+    html += "</div>";
+
     html += "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
     html += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
     html += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
+    html += "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+}
+
+// 接收并设置全局采集与上报周期
+void handleSetInterval() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    if (httpServer.hasArg("interval")) {
+        long val = httpServer.arg("interval").toInt();
+        if (val >= 1000 && val <= 60000) {
+            tempReportIntervalMs = val;
+            saveGlobalConfig();
+            Serial.printf("[Config] Web 端成功修改采集上报周期为: %lu ms\n", tempReportIntervalMs);
+        } else {
+            httpServer.send(200, "text/html", "<h3>⚠️ 设置失败：周期必须在 1000 ~ 60000 ms 之间！</h3><a href='/'>返回</a>");
+            return;
+        }
+    }
+
+    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>设置成功</title>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += "<meta http-equiv='refresh' content='2;url=/'>";
+    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
+    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    html += "h2{color:#007aff;margin-bottom:10px;}</style></head><body>";
+    html += "<div class='card'><h2>⏱️ 采集周期已更新并生效！</h2>";
+    html += "<p>当前采集与上报周期已设置为: <b>" + String(tempReportIntervalMs) + " ms</b> (" + String((float)tempReportIntervalMs / 1000.0, 1) + " 秒)</p>";
+    html += "<p style='color:#888;font-size:13px;'>已持久化存入 Flash，2 秒后自动返回首页...</p>";
+    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
     html += "</div></body></html>";
     httpServer.send(200, "text/html", html);
 }
@@ -681,8 +769,9 @@ void setup() {
     tft.setCursor(55, 110);
     tft.print("System Starting...");
 
-    // 2. 扫描 DS18B20 传感器
+    // 2. 扫描 DS18B20 传感器并加载历史配置
     scanAndRegisterSensors();
+    loadGlobalConfig();
 
     // 3. 绘制两列四行固定布局
     drawScreenLayout();
@@ -710,6 +799,7 @@ void setup() {
     httpUpdater.setup(&httpServer, "/update");
     httpServer.on("/", handleRoot);
     httpServer.on("/calibrate", handleCalibrate);
+    httpServer.on("/set-interval", handleSetInterval);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());
@@ -735,9 +825,9 @@ void loop() {
     httpServer.handleClient();
     ArduinoOTA.handle();
 
-    // 3. 定时每 4 秒轮询一次所有探头并刷新屏幕与 HomeKit
+    // 3. 定时按设定的采集周期轮询一次所有探头并刷新屏幕与 HomeKit
     static unsigned long lastTempReadTime = 0;
-    if (millis() - lastTempReadTime >= 4000) {
+    if (millis() - lastTempReadTime >= tempReportIntervalMs) {
         lastTempReadTime = millis();
         readAndNotifyTemperatures();
     }
