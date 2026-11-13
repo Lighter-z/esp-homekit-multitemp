@@ -59,6 +59,8 @@ struct SensorMetadata {
     float rawTemp;           // 最近一次读取的有效原始温度 (摄氏度)
     float currentTemp;       // 加上 offset 后的有效最终温度 (摄氏度)
     float offset;            // 独立校准偏差补偿 (支持正负数，默认 0.0)
+    float minTemp;           // 温度报警下限阈值 (默认 0.0 ℃，低于此值屏幕变红)
+    float maxTemp;           // 温度报警上限阈值 (默认 35.0 ℃，高于此值屏幕变红)
     char name[32];           // 探头展示名称
 };
 
@@ -87,7 +89,7 @@ String formatDeviceAddress(DeviceAddress addr) {
     return str;
 }
 
-// ======================== 探头独立温度偏差校准存储 (LittleFS 掉电持久化) ========================
+// ======================== 探头独立温度偏差校准与报警阈值存储 (LittleFS 掉电持久化) ========================
 void loadSensorOffsets() {
     if (!LittleFS.begin()) {
         Serial.println("[FS] 挂载 LittleFS 失败，正在格式化...");
@@ -96,24 +98,49 @@ void loadSensorOffsets() {
     }
     File f = LittleFS.open("/offsets.txt", "r");
     if (!f) {
-        Serial.println("[Calib] 未找到校准文件 /offsets.txt，所有探头使用默认偏差 0.0 ℃");
+        Serial.println("[Calib] 未找到配置文件 /offsets.txt，所有探头使用默认值 (偏差 0.0, 阈值 0.0~35.0 ℃)");
         return;
     }
-    Serial.println("[Calib] 正在加载探头校准配置文件...");
+    Serial.println("[Calib] 正在加载探头校准偏差与温控阈值配置文件...");
     while (f.available()) {
         String line = f.readStringUntil('\n');
         line.trim();
         if (line.length() < 10) continue;
-        int sep = line.indexOf(' ');
-        if (sep > 0) {
-            String rom = line.substring(0, sep);
+        int sep1 = line.indexOf(' ');
+        if (sep1 > 0) {
+            String rom = line.substring(0, sep1);
             rom.trim();
             rom.toUpperCase();
-            float offset = line.substring(sep + 1).toFloat();
+            String rest = line.substring(sep1 + 1);
+            rest.trim();
+
+            float offset = 0.0;
+            float minT = 0.0;
+            float maxT = 35.0;
+
+            int sep2 = rest.indexOf(' ');
+            if (sep2 > 0) {
+                offset = rest.substring(0, sep2).toFloat();
+                String rest2 = rest.substring(sep2 + 1);
+                rest2.trim();
+                int sep3 = rest2.indexOf(' ');
+                if (sep3 > 0) {
+                    minT = rest2.substring(0, sep3).toFloat();
+                    maxT = rest2.substring(sep3 + 1).toFloat();
+                } else {
+                    minT = rest2.toFloat();
+                }
+            } else {
+                offset = rest.toFloat();
+            }
+
             for (int i = 0; i < totalActiveSensors; i++) {
                 if (formatDeviceAddress(activeSensors[i].address) == rom) {
                     activeSensors[i].offset = offset;
-                    Serial.printf("  -> [Calib] 探头 %d (%s) 成功匹配设定偏差: %+.1f ℃\n", i + 1, rom.c_str(), offset);
+                    activeSensors[i].minTemp = minT;
+                    activeSensors[i].maxTemp = maxT;
+                    Serial.printf("  -> [Calib] 探头 %d (%s) 设定: 偏差 %+.1f ℃, 报警区间 [%.1f ~ %.1f ℃]\n", 
+                                  i + 1, rom.c_str(), offset, minT, maxT);
                 }
             }
         }
@@ -128,10 +155,14 @@ void saveSensorOffsets() {
         return;
     }
     for (int i = 0; i < totalActiveSensors; i++) {
-        f.printf("%s %.2f\n", formatDeviceAddress(activeSensors[i].address).c_str(), activeSensors[i].offset);
+        f.printf("%s %.2f %.1f %.1f\n", 
+                 formatDeviceAddress(activeSensors[i].address).c_str(), 
+                 activeSensors[i].offset, 
+                 activeSensors[i].minTemp, 
+                 activeSensors[i].maxTemp);
     }
     f.close();
-    Serial.println("[Calib] 探头温度偏差校准值已成功写入 LittleFS 保存！");
+    Serial.println("[Calib] 探头校准偏差与温控阈值已成功写入 LittleFS 保存！");
 }
 
 // 格式化硬件从上电开始的累计运行时间 (断电后硬件清零)
@@ -460,11 +491,20 @@ void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     tft.setCursor(xBase + 8, yBase + 18);
     tft.printf("#%d", slotIndex + 1);
 
-    // 第二行：打印温度数值 (TextSize=3 大字号覆写刷新，零闪烁)
+    // 第二行：打印温度数值 (TextSize=3 大字号覆写刷新，超出上下限变红，正常变绿)
     tft.setTextSize(3);
     tft.setCursor(xBase + 46, yBase + 14);
     if (isOnline && temp > -50.0 && temp < 125.0) {
-        tft.setTextColor(COLOR_GREEN, COLOR_BLACK);
+        bool isAlert = false;
+        if (slotIndex < totalActiveSensors) {
+            float minT = activeSensors[slotIndex].minTemp;
+            float maxT = activeSensors[slotIndex].maxTemp;
+            if (temp < minT || temp > maxT) {
+                isAlert = true;
+            }
+        }
+        uint16_t textColor = isAlert ? COLOR_RED : COLOR_GREEN;
+        tft.setTextColor(textColor, COLOR_BLACK);
         tft.printf("%5.1fC", temp);
     } else {
         tft.setTextColor(COLOR_DARKGREY, COLOR_BLACK);
@@ -510,6 +550,8 @@ void scanAndRegisterSensors() {
         s.rawTemp = 0.0;
         s.currentTemp = 0.0;
         s.offset = 0.0;
+        s.minTemp = 0.0;
+        s.maxTemp = 35.0;
         snprintf(s.name, sizeof(s.name), "温度 %d (IO12)", totalActiveSensors + 1);
         Serial.printf("  -> 探头 %d [GPIO12] ROM: %s\n", totalActiveSensors + 1, formatDeviceAddress(s.address).c_str());
         totalActiveSensors++;
@@ -525,6 +567,8 @@ void scanAndRegisterSensors() {
         s.rawTemp = 0.0;
         s.currentTemp = 0.0;
         s.offset = 0.0;
+        s.minTemp = 0.0;
+        s.maxTemp = 35.0;
         snprintf(s.name, sizeof(s.name), "温度 %d (IO13)", totalActiveSensors + 1);
         Serial.printf("  -> 探头 %d [GPIO13] ROM: %s\n", totalActiveSensors + 1, formatDeviceAddress(s.address).c_str());
         totalActiveSensors++;
@@ -601,125 +645,145 @@ void readAndNotifyTemperatures() {
     reportHomeKitTemperatures();
 }
 
-// ======================== Web 状态仪表盘 ========================
+// ======================== Web 状态仪表盘 (流式分块传输，杜绝内存碎片) ========================
 void handleRoot() {
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
-    html += ".card{background:white;max-width:500px;margin:15px auto;padding:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "h1{font-size:20px;color:#222;margin-bottom:5px;}p.sub{color:#888;font-size:13px;margin-top:0;}";
-    html += ".sensor-box{background:#f8f9fa;border:1px solid #e9ecef;border-radius:8px;padding:12px;margin:10px 0;text-align:left;}";
-    html += ".sensor-name{font-weight:bold;color:#333;font-size:16px;}";
-    html += ".sensor-temp{float:right;font-size:22px;font-weight:bold;color:#007aff;}";
-    html += ".sensor-addr{font-size:12px;color:#999;font-family:monospace;margin-top:4px;}";
-    html += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
-    html += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}</style>";
-    
-    // JS 实时递增运行时间与根据采集周期自动刷新页面
-    html += "<script>";
-    html += "var upSec=" + String(millis() / 1000) + ";";
-    html += "function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;";
-    html += "if(d>0)return d+'天 '+(h<10?'0':'')+h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
-    html += "if(h>0)return h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
-    html += "return m+'分 '+(sec<10?'0':'')+sec+'秒';}";
-    html += "setInterval(function(){upSec++;var el=document.getElementById('uptime-box');if(el)el.innerText=fmtUp(upSec);},1000);";
-    html += "var rInt=" + String(tempSampleIntervalMs) + ";";
-    html += "setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},Math.max(3000,rInt));";
-    html += "</script>";
-    html += "</head><body>";
-    
-    html += "<div class='card'><h1>🌡️ DS18B20 温度监测器</h1>";
-    html += "<p class='sub'>在线探头总数: <b>" + String(totalActiveSensors) + "</b> 个 | IP: " + WiFi.localIP().toString() + "</p>";
+    httpServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    httpServer.send(200, "text/html", "");
 
-    // 运行时间卡片 (上电开始累计，断电清零)
-    html += "<div style='background:#f4f6f8;border:1px solid #e1e4e8;border-radius:8px;padding:10px 14px;margin:12px 0;text-align:left;display:flex;justify-content:space-between;align-items:center;'>";
-    html += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>⏱️ 系统累计运行时间</div>";
-    html += "<div style='font-size:11px;color:#888;margin-top:2px;'>硬件上电开始累计，断电重启后自动清零</div></div>";
-    html += "<div style='font-size:14px;font-weight:bold;color:#007aff;font-family:monospace;' id='uptime-box'>" + getFormattedUptime() + "</div>";
-    html += "</div>";
+    // 1. 发送 HTML 头部、样式与动态计时刷新脚本
+    String chunk = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪</title>";
+    chunk += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    chunk += "<style>";
+    chunk += "body{font-family:Arial,sans-serif;background:#f0f2f5;padding:15px;text-align:center;}";
+    chunk += ".card{background:white;max-width:500px;margin:15px auto;padding:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    chunk += "h1{font-size:20px;color:#222;margin-bottom:5px;}p.sub{color:#888;font-size:13px;margin-top:0;}";
+    chunk += ".sbox{background:#f8f9fa;border:1px solid #e9ecef;border-radius:8px;padding:10px 12px;margin:10px 0;text-align:left;}";
+    chunk += ".sname{font-weight:bold;color:#333;font-size:15px;}.stemp{float:right;font-size:20px;font-weight:bold;}";
+    chunk += ".saddr{font-size:11px;color:#999;font-family:monospace;margin-top:4px;}";
+    chunk += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
+    chunk += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}";
+    chunk += ".tin{padding:3px;border:1px solid #ccc;border-radius:4px;text-align:center;}";
+    chunk += "</style>";
+    chunk += "<script>";
+    chunk += "var upSec=" + String(millis() / 1000) + ";";
+    chunk += "function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;";
+    chunk += "if(d>0)return d+'天 '+(h<10?'0':'')+h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
+    chunk += "if(h>0)return h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
+    chunk += "return m+'分 '+(sec<10?'0':'')+sec+'秒';}";
+    chunk += "setInterval(function(){upSec++;var el=document.getElementById('uptime-box');if(el)el.innerText=fmtUp(upSec);},1000);";
+    chunk += "var rInt=" + String(tempSampleIntervalMs) + ";";
+    chunk += "setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},Math.max(3000,rInt));";
+    chunk += "</script></head><body><div class='card'>";
+    httpServer.sendContent(chunk);
 
-    // 醒目的 Apple HomeKit 专属配对码展示卡片
-    html += "<div style='background:#fef5f7;border:1.5px solid #ff2d55;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>";
-    html += "<div style='font-size:13px;font-weight:bold;color:#ff2d55;'>🍎 Apple HomeKit 专属设备配对码</div>";
-    html += "<div style='font-size:28px;font-weight:bold;color:#1c1c1e;letter-spacing:3px;margin:6px 0;font-family:monospace;'>" + String(deviceHomeKitPassword) + "</div>";
-    html += "<div style='font-size:12px;color:#555;'>配件名称: <b>" + String(deviceAccessoryName) + "</b> | 硬件 ChipID: <b>0x" + String(deviceChipHex) + "</b></div>";
-    html += "<div style='font-size:11px;color:#888;margin-top:4px;'>打开 iPhone/iPad【家庭】App ➡️ 添加配件 ➡️ 更多选项 ➡️ 输入此码即可配对</div>";
-    html += "</div>";
+    // 2. 发送标题、探头统计、累计运行时间与 HomeKit 配对码卡片
+    chunk = "<h1>🌡️ DS18B20 温度监测器</h1>";
+    chunk += "<p class='sub'>在线探头总数: <b>" + String(totalActiveSensors) + "</b> 个 | IP: " + WiFi.localIP().toString() + "</p>";
+    chunk += "<div style='background:#f4f6f8;border:1px solid #e1e4e8;border-radius:8px;padding:10px 14px;margin:12px 0;text-align:left;display:flex;justify-content:space-between;align-items:center;'>";
+    chunk += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>⏱️ 系统累计运行时间</div>";
+    chunk += "<div style='font-size:11px;color:#888;margin-top:2px;'>硬件上电开始累计，断电重启后自动清零</div></div>";
+    chunk += "<div style='font-size:14px;font-weight:bold;color:#007aff;font-family:monospace;' id='uptime-box'>" + getFormattedUptime() + "</div>";
+    chunk += "</div>";
+    chunk += "<div style='background:#fef5f7;border:1.5px solid #ff2d55;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>";
+    chunk += "<div style='font-size:13px;font-weight:bold;color:#ff2d55;'>🍎 Apple HomeKit 专属设备配对码</div>";
+    chunk += "<div style='font-size:28px;font-weight:bold;color:#1c1c1e;letter-spacing:3px;margin:6px 0;font-family:monospace;'>" + String(deviceHomeKitPassword) + "</div>";
+    chunk += "<div style='font-size:12px;color:#555;'>配件名称: <b>" + String(deviceAccessoryName) + "</b> | 硬件 ChipID: <b>0x" + String(deviceChipHex) + "</b></div>";
+    chunk += "<div style='font-size:11px;color:#888;margin-top:4px;'>打开 iPhone/iPad【家庭】App ➡️ 添加配件 ➡️ 更多选项 ➡️ 输入此码即可配对</div>";
+    chunk += "</div>";
+    httpServer.sendContent(chunk);
 
+    // 3. 发送实时探头独立状态卡片
     if (totalActiveSensors == 0) {
-        html += "<div class='sensor-box' style='color:#e67e22;'>⚠️ 当前未检测到任何 DS18B20 探头，请检查 GPIO12/13 接线与 4.7kΩ 上拉电阻！</div>";
+        httpServer.sendContent("<div class='sbox' style='color:#e67e22;'>⚠️ 当前未检测到任何 DS18B20 探头，请检查 GPIO12/13 接线与 4.7kΩ 上拉电阻！</div>");
     } else {
         for (int i = 0; i < totalActiveSensors; i++) {
             SensorMetadata &s = activeSensors[i];
             char offsetStr[16];
             snprintf(offsetStr, sizeof(offsetStr), "%+.1f", s.offset);
-            html += "<div class='sensor-box'>";
-            html += "<div style='float:right;text-align:right;'>";
-            html += "<span class='sensor-temp'>" + String(s.currentTemp, 1) + " ℃</span>";
-            html += "<div style='font-size:12px;color:#888;margin-top:2px;'>原始: " + String(s.rawTemp, 1) + " ℃ (偏差: " + String(offsetStr) + " ℃)</div>";
-            html += "</div>";
-            html += "<div class='sensor-name'>[" + String(i + 1) + "] " + String(s.name) + "</div>";
-            html += "<div class='sensor-addr'>ROM: " + formatDeviceAddress(s.address) + "</div>";
-            html += "</div>";
+            bool isAlert = (s.currentTemp < s.minTemp || s.currentTemp > s.maxTemp);
+            chunk = "<div class='sbox'>";
+            chunk += "<div style='float:right;text-align:right;'>";
+            chunk += "<span class='stemp' style='color:" + String(isAlert ? "#ff3b30" : "#007aff") + ";'>" + String(s.currentTemp, 1) + " ℃" + (isAlert ? " ⚠️" : "") + "</span>";
+            chunk += "<div style='font-size:12px;color:#888;margin-top:2px;'>原始: " + String(s.rawTemp, 1) + " ℃ (偏差: " + String(offsetStr) + " ℃)</div>";
+            chunk += "<div style='font-size:11px;color:#666;margin-top:2px;'>报警区间: <b>" + String(s.minTemp, 1) + " ~ " + String(s.maxTemp, 1) + " ℃</b></div>";
+            chunk += "</div>";
+            chunk += "<div class='sname'>[" + String(i + 1) + "] " + String(s.name) + "</div>";
+            chunk += "<div class='saddr'>ROM: " + formatDeviceAddress(s.address) + "</div>";
+            chunk += "</div>";
+            httpServer.sendContent(chunk);
         }
 
-        // 独立正负温度偏差校准表单卡片
-        html += "<div style='background:#fdfaf2;border:1.5px solid #ff9500;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
-        html += "<div style='font-size:14px;font-weight:bold;color:#ff9500;margin-bottom:8px;'>⚖️ 探头温度偏差校准 (支持正负数)</div>";
-        html += "<form method='POST' action='/calibrate'>";
-        html += "<table style='width:100%;border-collapse:collapse;font-size:13px;'>";
-        html += "<tr style='border-bottom:1px solid #eee;color:#888;height:28px;'><th>探头</th><th>原始温度</th><th>设定偏差(℃)</th></tr>";
+        // 4. 发送探头参数配置卡片 (偏差补偿与上下限温控阈值表格)
+        chunk = "<div style='background:#fdfaf2;border:1.5px solid #ff9500;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
+        chunk += "<div style='font-size:14px;font-weight:bold;color:#ff9500;margin-bottom:8px;'>⚙️ 探头参数配置 (偏差补偿 & 报警温控阈值)</div>";
+        chunk += "<form method='POST' action='/calibrate'>";
+        chunk += "<table style='width:100%;border-collapse:collapse;font-size:12px;'>";
+        chunk += "<tr style='border-bottom:1px solid #eee;color:#888;height:28px;'>";
+        chunk += "<th>探头</th><th>实时</th><th>偏差(℃)</th><th>下限(℃)</th><th>上限(℃)</th></tr>";
+        httpServer.sendContent(chunk);
+
         for (int i = 0; i < totalActiveSensors; i++) {
             SensorMetadata &s = activeSensors[i];
-            char offsetVal[16];
+            char offsetVal[16], minVal[16], maxVal[16];
             snprintf(offsetVal, sizeof(offsetVal), "%.1f", s.offset);
-            html += "<tr style='border-bottom:1px solid #f2f2f2;height:38px;'>";
-            html += "<td><b>[" + String(i + 1) + "]</b> " + String(s.name) + "</td>";
-            html += "<td>" + String(s.rawTemp, 1) + " ℃</td>";
-            html += "<td><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' style='width:75px;padding:4px 6px;border:1px solid #ccc;border-radius:4px;text-align:center;'> ℃</td>";
-            html += "</tr>";
+            snprintf(minVal, sizeof(minVal), "%.1f", s.minTemp);
+            snprintf(maxVal, sizeof(maxVal), "%.1f", s.maxTemp);
+            bool isAlert = (s.currentTemp < s.minTemp || s.currentTemp > s.maxTemp);
+            String tempColor = isAlert ? "color:#ff3b30;font-weight:bold;" : "color:#34c759;font-weight:bold;";
+
+            chunk = "<tr style='border-bottom:1px solid #f2f2f2;height:38px;'>";
+            chunk += "<td style='white-space:nowrap;'><b>[" + String(i + 1) + "]</b></td>";
+            chunk += "<td style='text-align:center;'><span style='" + tempColor + "'>" + String(s.currentTemp, 1) + (isAlert ? "⚠️" : "") + "</span></td>";
+            chunk += "<td style='text-align:center;'><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' class='tin' style='width:52px;'></td>";
+            chunk += "<td style='text-align:center;'><input type='number' step='0.5' min='-40.0' max='120.0' name='min_" + String(i) + "' value='" + String(minVal) + "' class='tin' style='width:48px;'></td>";
+            chunk += "<td style='text-align:center;'><input type='number' step='0.5' min='-40.0' max='120.0' name='max_" + String(i) + "' value='" + String(maxVal) + "' class='tin' style='width:48px;'></td>";
+            chunk += "</tr>";
+            httpServer.sendContent(chunk);
         }
-        html += "</table>";
-        html += "<button type='submit' class='btn' style='background:#ff9500;width:100%;margin-top:12px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存校准偏差并即刻生效 (掉电保存)</button>";
-        html += "<div style='font-size:11px;color:#999;margin-top:6px;text-align:center;'>💡 偏高填负数(如 -1.5)，偏低填正数(如 +3.6)，自动与 64位 ROM 永久绑定</div>";
-        html += "</form>";
-        html += "</div>";
+
+        chunk = "</table>";
+        chunk += "<button type='submit' class='btn' style='background:#ff9500;width:100%;margin-top:12px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存探头偏差与温控阈值 (掉电保存)</button>";
+        chunk += "<div style='font-size:11px;color:#666;margin-top:8px;line-height:1.5;'>";
+        chunk += "💡 <b>3.2寸屏幕变色规则说明</b>：<br>";
+        chunk += "• 正常状态：温度在 <b>[下限 ~ 上限]</b> 范围内时，大屏字体显示为 <b style='color:#34c759;'>绿色</b>；<br>";
+        chunk += "• 超限报警：温度低于【下限】或高于【上限】时，大屏字体自动变为 <b style='color:#ff3b30;'>红色报警</b>！<br>";
+        chunk += "• 参数与探头 64位 ROM 硬件芯片码永久绑定，掉电不丢失。";
+        chunk += "</div></form></div>";
+        httpServer.sendContent(chunk);
     }
 
-    // 采集周期与上报周期分别设置卡片
-    html += "<div style='background:#f0f8ff;border:1.5px solid #007aff;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
-    html += "<div style='font-size:14px;font-weight:bold;color:#007aff;margin-bottom:8px;'>⏱️ 采集与上报周期分别设置</div>";
-    html += "<form method='POST' action='/set-interval'>";
-    
-    html += "<div style='display:flex;justify-content:space-between;align-items:center;margin:10px 0;'>";
-    html += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>1. 探头采集周期 (屏幕刷新):</div>";
-    html += "<div style='font-size:11px;color:#888;'>DS18B20 测温转换与 3.2寸屏刷新周期</div></div>";
-    html += "<div><input type='number' name='sample_interval' min='1000' max='60000' step='500' value='" + String(tempSampleIntervalMs) + "' style='width:85px;padding:5px 6px;border:1px solid #ccc;border-radius:4px;text-align:center;font-weight:bold;font-size:14px;'>";
-    html += "<span style='font-size:13px;color:#666;'> ms</span></div>";
-    html += "</div>";
+    // 5. 发送采集周期与上报周期分别设置卡片
+    chunk = "<div style='background:#f0f8ff;border:1.5px solid #007aff;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
+    chunk += "<div style='font-size:14px;font-weight:bold;color:#007aff;margin-bottom:8px;'>⏱️ 采集与上报周期分别设置</div>";
+    chunk += "<form method='POST' action='/set-interval'>";
+    chunk += "<div style='display:flex;justify-content:space-between;align-items:center;margin:10px 0;'>";
+    chunk += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>1. 探头采集周期 (屏幕刷新):</div>";
+    chunk += "<div style='font-size:11px;color:#888;'>DS18B20 测温转换与 3.2寸屏刷新周期</div></div>";
+    chunk += "<div><input type='number' name='sample_interval' min='1000' max='60000' step='500' value='" + String(tempSampleIntervalMs) + "' class='tin' style='width:80px;font-weight:bold;font-size:14px;'>";
+    chunk += "<span style='font-size:13px;color:#666;'> ms</span></div>";
+    chunk += "</div>";
+    chunk += "<div style='display:flex;justify-content:space-between;align-items:center;margin:12px 0 10px 0;'>";
+    chunk += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>2. HomeKit 上报周期 (App 同步):</div>";
+    chunk += "<div style='font-size:11px;color:#888;'>向苹果【家庭】App 及 Siri 推送通知周期</div></div>";
+    chunk += "<div><input type='number' name='report_interval' min='1000' max='60000' step='500' value='" + String(tempReportIntervalMs) + "' class='tin' style='width:80px;font-weight:bold;font-size:14px;'>";
+    chunk += "<span style='font-size:13px;color:#666;'> ms</span></div>";
+    chunk += "</div>";
+    chunk += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存双周期设置并即刻生效 (掉电保存)</button>";
+    chunk += "<div style='font-size:11px;color:#555;margin-top:10px;line-height:1.6;background:#e8f2fc;padding:8px;border-radius:6px;'>";
+    chunk += "<b>📌 限制条件与设置建议：</b><br>";
+    chunk += "• <b>下限限制</b>：两者均不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片自发热，测温严重失准！<br>";
+    chunk += "• <b>上限限制</b>：两者均不得超过 <b>60000 ms (60秒)</b>。<br>";
+    chunk += "• <b>匹配建议</b>：建议 <b>上报周期 ≥ 采集周期</b>（例如采集设 3000ms，上报设 5000ms）。采集保证本地屏幕灵敏更新，上报避免向 HomeKit 重复广播相同读数。";
+    chunk += "</div></form></div>";
+    httpServer.sendContent(chunk);
 
-    html += "<div style='display:flex;justify-content:space-between;align-items:center;margin:12px 0 10px 0;'>";
-    html += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>2. HomeKit 上报周期 (App 同步):</div>";
-    html += "<div style='font-size:11px;color:#888;'>向苹果【家庭】App 及 Siri 推送通知周期</div></div>";
-    html += "<div><input type='number' name='report_interval' min='1000' max='60000' step='500' value='" + String(tempReportIntervalMs) + "' style='width:85px;padding:5px 6px;border:1px solid #ccc;border-radius:4px;text-align:center;font-weight:bold;font-size:14px;'>";
-    html += "<span style='font-size:13px;color:#666;'> ms</span></div>";
-    html += "</div>";
-
-    html += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存双周期设置并即刻生效 (掉电保存)</button>";
-    html += "<div style='font-size:11px;color:#555;margin-top:10px;line-height:1.6;background:#e8f2fc;padding:8px;border-radius:6px;'>";
-    html += "<b>📌 限制条件与设置建议：</b><br>";
-    html += "• <b>下限限制</b>：两者均不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片自发热，测温严重失准！<br>";
-    html += "• <b>上限限制</b>：两者均不得超过 <b>60000 ms (60秒)</b>。<br>";
-    html += "• <b>匹配建议</b>：建议 <b>上报周期 ≥ 采集周期</b>（例如采集设 3000ms，上报设 5000ms）。采集保证本地屏幕灵敏更新，上报避免向 HomeKit 重复广播相同读数。";
-    html += "</div>";
-    html += "</form>";
-    html += "</div>";
-
-    html += "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
-    html += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
-    html += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
+    // 6. 发送底部升级与配网按钮，并结束分块传输
+    chunk = "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
+    chunk += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
+    chunk += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
+    chunk += "</div></body></html>";
+    httpServer.sendContent(chunk);
+    httpServer.sendContent(""); // 结束分块
 }
 
 // 接收并设置全局采集与上报周期
@@ -777,7 +841,7 @@ void handleSetInterval() {
     httpServer.send(200, "text/html", html);
 }
 
-// 接收并保存探头偏差校准值
+// 接收并保存探头参数 (偏差补偿与温控上下限阈值)
 void handleCalibrate() {
     if (httpServer.method() != HTTP_POST) {
         httpServer.send(405, "text/plain", "Method Not Allowed");
@@ -785,20 +849,36 @@ void handleCalibrate() {
     }
 
     for (int i = 0; i < totalActiveSensors; i++) {
-        String paramName = "offset_" + String(i);
-        if (httpServer.hasArg(paramName)) {
-            float val = httpServer.arg(paramName).toFloat();
+        String pOffset = "offset_" + String(i);
+        String pMin = "min_" + String(i);
+        String pMax = "max_" + String(i);
+
+        if (httpServer.hasArg(pOffset)) {
+            float val = httpServer.arg(pOffset).toFloat();
             if (val >= -30.0 && val <= 30.0) {
                 activeSensors[i].offset = val;
-                Serial.printf("[Calib] 收到探头 %d (%s) 设定偏差: %+.1f ℃\n", i + 1, activeSensors[i].name, val);
             }
         }
+        if (httpServer.hasArg(pMin)) {
+            float val = httpServer.arg(pMin).toFloat();
+            if (val >= -50.0 && val <= 125.0) {
+                activeSensors[i].minTemp = val;
+            }
+        }
+        if (httpServer.hasArg(pMax)) {
+            float val = httpServer.arg(pMax).toFloat();
+            if (val >= -50.0 && val <= 125.0) {
+                activeSensors[i].maxTemp = val;
+            }
+        }
+        Serial.printf("[Config] 探头 %d (%s) 设定 -> 偏差: %+.1f ℃, 下限: %.1f ℃, 上限: %.1f ℃\n",
+                      i + 1, activeSensors[i].name, activeSensors[i].offset, activeSensors[i].minTemp, activeSensors[i].maxTemp);
     }
 
     // 永久写入 LittleFS Flash 文件系统
     saveSensorOffsets();
 
-    // 立即刷新一次温度与界面
+    // 立即刷新一次温度与界面 (重新计算颜色并刷屏)
     readAndNotifyTemperatures();
 
     String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>保存成功</title>";
@@ -807,8 +887,8 @@ void handleCalibrate() {
     html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
     html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
     html += "h2{color:#34c759;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>✅ 校准值已成功保存！</h2>";
-    html += "<p>探头偏差补偿已永久存入 Flash，并已即刻同步至 3.2寸大屏与 Apple HomeKit。</p>";
+    html += "<div class='card'><h2>✅ 探头参数配置已成功保存！</h2>";
+    html += "<p>偏差补偿与上下限报警阈值已永久存入 Flash，3.2寸大屏显示颜色与 HomeKit 已即刻同步更新。</p>";
     html += "<p style='color:#888;font-size:13px;'>2 秒后自动返回首页...</p>";
     html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
     html += "</div></body></html>";
