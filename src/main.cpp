@@ -65,8 +65,11 @@ struct SensorMetadata {
 SensorMetadata activeSensors[8];
 int totalActiveSensors = 0;
 
-// 温度采集与上报周期 (毫秒)，默认 4000ms (可通过网页端自由设置并在 LittleFS 中保存)
-unsigned long tempReportIntervalMs = 4000;
+// 温度采集周期 (探头读取与大屏刷新，毫秒)，默认 3000ms
+unsigned long tempSampleIntervalMs = 3000;
+
+// 温度上报周期 (HomeKit 推送通知，毫秒)，默认 5000ms
+unsigned long tempReportIntervalMs = 5000;
 
 // Web 服务器与本地 WebOTA
 ESP8266WebServer httpServer(80);
@@ -131,6 +134,24 @@ void saveSensorOffsets() {
     Serial.println("[Calib] 探头温度偏差校准值已成功写入 LittleFS 保存！");
 }
 
+// 格式化硬件从上电开始的累计运行时间 (断电后硬件清零)
+String getFormattedUptime() {
+    unsigned long totalSec = millis() / 1000;
+    unsigned long days = totalSec / 86400;
+    unsigned int hours = (totalSec % 86400) / 3600;
+    unsigned int minutes = (totalSec % 3600) / 60;
+    unsigned int seconds = totalSec % 60;
+    char buf[64];
+    if (days > 0) {
+        snprintf(buf, sizeof(buf), "%lu天 %02u小时 %02u分 %02u秒", days, hours, minutes, seconds);
+    } else if (hours > 0) {
+        snprintf(buf, sizeof(buf), "%u小时 %02u分 %02u秒", hours, minutes, seconds);
+    } else {
+        snprintf(buf, sizeof(buf), "%u分 %02u秒", minutes, seconds);
+    }
+    return String(buf);
+}
+
 // ======================== 全局采集与上报周期配置存储 (LittleFS 掉电持久化) ========================
 void loadGlobalConfig() {
     if (!LittleFS.begin()) {
@@ -138,16 +159,28 @@ void loadGlobalConfig() {
     }
     File f = LittleFS.open("/config.txt", "r");
     if (f) {
-        String valStr = f.readStringUntil('\n');
-        valStr.trim();
-        long val = valStr.toInt();
-        if (val >= 1000 && val <= 60000) {
-            tempReportIntervalMs = val;
-            Serial.printf("[Config] 成功从 LittleFS 加载采集上报周期: %lu ms\n", tempReportIntervalMs);
+        while (f.available()) {
+            String line = f.readStringUntil('\n');
+            line.trim();
+            if (line.startsWith("sample=")) {
+                long val = line.substring(7).toInt();
+                if (val >= 1000 && val <= 60000) tempSampleIntervalMs = val;
+            } else if (line.startsWith("report=")) {
+                long val = line.substring(7).toInt();
+                if (val >= 1000 && val <= 60000) tempReportIntervalMs = val;
+            } else if (line.length() > 0 && isDigit(line[0])) {
+                // 向下兼容旧版单一数值格式
+                long val = line.toInt();
+                if (val >= 1000 && val <= 60000) {
+                    tempSampleIntervalMs = val;
+                    tempReportIntervalMs = val;
+                }
+            }
         }
         f.close();
+        Serial.printf("[Config] 成功加载配置 -> 采样采集: %lu ms, HomeKit上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
     } else {
-        Serial.printf("[Config] 未找到 /config.txt，使用默认采集上报周期: %lu ms\n", tempReportIntervalMs);
+        Serial.printf("[Config] 未找到 /config.txt，使用默认周期 -> 采样: %lu ms, 上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
     }
 }
 
@@ -157,9 +190,10 @@ void saveGlobalConfig() {
         Serial.println("[Config] 打开 /config.txt 写入失败！");
         return;
     }
-    f.printf("%lu\n", tempReportIntervalMs);
+    f.printf("sample=%lu\n", tempSampleIntervalMs);
+    f.printf("report=%lu\n", tempReportIntervalMs);
     f.close();
-    Serial.printf("[Config] 采集上报周期已成功写入 LittleFS: %lu ms\n", tempReportIntervalMs);
+    Serial.printf("[Config] 周期配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
 }
 
 // ======================== 屏幕颜色常量与 3.2寸专属电荷泵配置 ========================
@@ -515,7 +549,8 @@ void scanAndRegisterSensors() {
 }
 
 // ======================== 读取传感器与推送 ========================
-void readAndNotifyTemperatures() {
+// 1. 读取 DS18B20 探头温度并刷新 3.2寸本地大屏 (按 tempSampleIntervalMs 独立周期触发)
+void sampleTemperatures() {
     if (totalActiveSensors <= 0) {
         refreshAllScreenSlots();
         return;
@@ -532,10 +567,8 @@ void readAndNotifyTemperatures() {
             s.rawTemp = raw_t;
             float final_t = raw_t + s.offset;
             s.currentTemp = final_t;
-            cha_temps[i]->value.float_value = final_t;
-            homekit_characteristic_notify(cha_temps[i], cha_temps[i]->value);
             updateScreenSlot(i, final_t, true);
-            Serial.printf("[Temp] %s: 原始 %.2f °C, 偏差 %+.1f °C -> 呈现 %.2f °C\n", s.name, raw_t, s.offset, final_t);
+            Serial.printf("[Sample] %s: 原始 %.2f °C, 偏差 %+.1f °C -> 呈现 %.2f °C\n", s.name, raw_t, s.offset, final_t);
         } else {
             updateScreenSlot(i, 0.0, false);
             Serial.printf("[Temp Warning] %s 读取异常\n", s.name);
@@ -546,6 +579,26 @@ void readAndNotifyTemperatures() {
     for (int i = totalActiveSensors; i < 8; i++) {
         updateScreenSlot(i, 0.0, false);
     }
+}
+
+// 2. 向 Apple HomeKit 推送最新温度通知 (按 tempReportIntervalMs 独立周期触发)
+void reportHomeKitTemperatures() {
+    if (totalActiveSensors <= 0) return;
+
+    for (int i = 0; i < totalActiveSensors; i++) {
+        SensorMetadata &s = activeSensors[i];
+        if (s.rawTemp > -50.0 && s.rawTemp < 125.0 && s.rawTemp != 85.0) {
+            cha_temps[i]->value.float_value = s.currentTemp;
+            homekit_characteristic_notify(cha_temps[i], cha_temps[i]->value);
+            Serial.printf("[HomeKit Report] %s: 上报 %.2f °C\n", s.name, s.currentTemp);
+        }
+    }
+}
+
+// 组合函数：同时执行采集与上报 (开机初始与校准保存后立即生效)
+void readAndNotifyTemperatures() {
+    sampleTemperatures();
+    reportHomeKitTemperatures();
 }
 
 // ======================== Web 状态仪表盘 ========================
@@ -561,11 +614,29 @@ void handleRoot() {
     html += ".sensor-addr{font-size:12px;color:#999;font-family:monospace;margin-top:4px;}";
     html += ".btn{display:inline-block;padding:10px 18px;margin:8px 4px;font-size:14px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
     html += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}</style>";
-    html += "<script>var rInt=" + String(tempReportIntervalMs) + ";setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},Math.max(3000,rInt));</script>";
+    
+    // JS 实时递增运行时间与根据采集周期自动刷新页面
+    html += "<script>";
+    html += "var upSec=" + String(millis() / 1000) + ";";
+    html += "function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;";
+    html += "if(d>0)return d+'天 '+(h<10?'0':'')+h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
+    html += "if(h>0)return h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
+    html += "return m+'分 '+(sec<10?'0':'')+sec+'秒';}";
+    html += "setInterval(function(){upSec++;var el=document.getElementById('uptime-box');if(el)el.innerText=fmtUp(upSec);},1000);";
+    html += "var rInt=" + String(tempSampleIntervalMs) + ";";
+    html += "setInterval(function(){var a=document.activeElement;if(!a||a.tagName!=='INPUT'){location.reload();}},Math.max(3000,rInt));";
+    html += "</script>";
     html += "</head><body>";
     
     html += "<div class='card'><h1>🌡️ DS18B20 温度监测器</h1>";
     html += "<p class='sub'>在线探头总数: <b>" + String(totalActiveSensors) + "</b> 个 | IP: " + WiFi.localIP().toString() + "</p>";
+
+    // 运行时间卡片 (上电开始累计，断电清零)
+    html += "<div style='background:#f4f6f8;border:1px solid #e1e4e8;border-radius:8px;padding:10px 14px;margin:12px 0;text-align:left;display:flex;justify-content:space-between;align-items:center;'>";
+    html += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>⏱️ 系统累计运行时间</div>";
+    html += "<div style='font-size:11px;color:#888;margin-top:2px;'>硬件上电开始累计，断电重启后自动清零</div></div>";
+    html += "<div style='font-size:14px;font-weight:bold;color:#007aff;font-family:monospace;' id='uptime-box'>" + getFormattedUptime() + "</div>";
+    html += "</div>";
 
     // 醒目的 Apple HomeKit 专属配对码展示卡片
     html += "<div style='background:#fef5f7;border:1.5px solid #ff2d55;border-radius:10px;padding:14px;margin:12px 0;text-align:center;'>";
@@ -615,23 +686,31 @@ void handleRoot() {
         html += "</div>";
     }
 
-    // 全局温度采集与上报周期设置卡片
+    // 采集周期与上报周期分别设置卡片
     html += "<div style='background:#f0f8ff;border:1.5px solid #007aff;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
-    html += "<div style='font-size:14px;font-weight:bold;color:#007aff;margin-bottom:8px;'>⏱️ 温度采集与上报周期设置</div>";
+    html += "<div style='font-size:14px;font-weight:bold;color:#007aff;margin-bottom:8px;'>⏱️ 采集与上报周期分别设置</div>";
     html += "<form method='POST' action='/set-interval'>";
+    
     html += "<div style='display:flex;justify-content:space-between;align-items:center;margin:10px 0;'>";
-    html += "<span style='font-size:13px;color:#333;'>当前上报周期:</span>";
-    html += "<div>";
-    html += "<input type='number' name='interval' min='1000' max='60000' step='500' value='" + String(tempReportIntervalMs) + "' style='width:95px;padding:5px 8px;border:1px solid #ccc;border-radius:4px;text-align:center;font-weight:bold;font-size:14px;'>";
-    html += "<span style='font-size:13px;color:#666;'> ms</span>";
+    html += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>1. 探头采集周期 (屏幕刷新):</div>";
+    html += "<div style='font-size:11px;color:#888;'>DS18B20 测温转换与 3.2寸屏刷新周期</div></div>";
+    html += "<div><input type='number' name='sample_interval' min='1000' max='60000' step='500' value='" + String(tempSampleIntervalMs) + "' style='width:85px;padding:5px 6px;border:1px solid #ccc;border-radius:4px;text-align:center;font-weight:bold;font-size:14px;'>";
+    html += "<span style='font-size:13px;color:#666;'> ms</span></div>";
     html += "</div>";
+
+    html += "<div style='display:flex;justify-content:space-between;align-items:center;margin:12px 0 10px 0;'>";
+    html += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>2. HomeKit 上报周期 (App 同步):</div>";
+    html += "<div style='font-size:11px;color:#888;'>向苹果【家庭】App 及 Siri 推送通知周期</div></div>";
+    html += "<div><input type='number' name='report_interval' min='1000' max='60000' step='500' value='" + String(tempReportIntervalMs) + "' style='width:85px;padding:5px 6px;border:1px solid #ccc;border-radius:4px;text-align:center;font-weight:bold;font-size:14px;'>";
+    html += "<span style='font-size:13px;color:#666;'> ms</span></div>";
     html += "</div>";
-    html += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存周期并即刻生效 (掉电保存)</button>";
+
+    html += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存双周期设置并即刻生效 (掉电保存)</button>";
     html += "<div style='font-size:11px;color:#555;margin-top:10px;line-height:1.6;background:#e8f2fc;padding:8px;border-radius:6px;'>";
     html += "<b>📌 限制条件与设置建议：</b><br>";
-    html += "• <b>下限限制</b>：不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片频繁转换自发热，测温严重失准！<br>";
-    html += "• <b>上限限制</b>：不得超过 <b>60000 ms (60秒)</b>。周期过长会导致手机端家庭 App 和屏幕数值响应迟缓。<br>";
-    html += "• <b>推荐范围</b>：建议设置在 <b>3000 ms ~ 10000 ms (3秒 ~ 10秒)</b> 之间（兼顾灵敏度、超低功耗与零发热）。";
+    html += "• <b>下限限制</b>：两者均不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片自发热，测温严重失准！<br>";
+    html += "• <b>上限限制</b>：两者均不得超过 <b>60000 ms (60秒)</b>。<br>";
+    html += "• <b>匹配建议</b>：建议 <b>上报周期 ≥ 采集周期</b>（例如采集设 3000ms，上报设 5000ms）。采集保证本地屏幕灵敏更新，上报避免向 HomeKit 重复广播相同读数。";
     html += "</div>";
     html += "</form>";
     html += "</div>";
@@ -650,17 +729,38 @@ void handleSetInterval() {
         return;
     }
 
+    bool updated = false;
+    if (httpServer.hasArg("sample_interval")) {
+        long sVal = httpServer.arg("sample_interval").toInt();
+        if (sVal >= 1000 && sVal <= 60000) {
+            tempSampleIntervalMs = sVal;
+            updated = true;
+        }
+    }
+    if (httpServer.hasArg("report_interval")) {
+        long rVal = httpServer.arg("report_interval").toInt();
+        if (rVal >= 1000 && rVal <= 60000) {
+            tempReportIntervalMs = rVal;
+            updated = true;
+        }
+    }
+    // 兼容旧参数名 interval
     if (httpServer.hasArg("interval")) {
         long val = httpServer.arg("interval").toInt();
         if (val >= 1000 && val <= 60000) {
+            tempSampleIntervalMs = val;
             tempReportIntervalMs = val;
-            saveGlobalConfig();
-            Serial.printf("[Config] Web 端成功修改采集上报周期为: %lu ms\n", tempReportIntervalMs);
-        } else {
-            httpServer.send(200, "text/html", "<h3>⚠️ 设置失败：周期必须在 1000 ~ 60000 ms 之间！</h3><a href='/'>返回</a>");
-            return;
+            updated = true;
         }
     }
+
+    if (!updated) {
+        httpServer.send(200, "text/html", "<h3>⚠️ 设置失败：周期必须在 1000 ~ 60000 ms 之间！</h3><a href='/'>返回</a>");
+        return;
+    }
+
+    saveGlobalConfig();
+    Serial.printf("[Config] Web 端已更新周期配置 -> 采集: %lu ms, 上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
 
     String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>设置成功</title>";
     html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
@@ -668,8 +768,9 @@ void handleSetInterval() {
     html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
     html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
     html += "h2{color:#007aff;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>⏱️ 采集周期已更新并生效！</h2>";
-    html += "<p>当前采集与上报周期已设置为: <b>" + String(tempReportIntervalMs) + " ms</b> (" + String((float)tempReportIntervalMs / 1000.0, 1) + " 秒)</p>";
+    html += "<div class='card'><h2>⏱️ 采集与上报周期已更新！</h2>";
+    html += "<p>• 探头采集/大屏刷新: <b>" + String(tempSampleIntervalMs) + " ms</b> (" + String((float)tempSampleIntervalMs / 1000.0, 1) + " 秒)<br>";
+    html += "• HomeKit 推送上报: <b>" + String(tempReportIntervalMs) + " ms</b> (" + String((float)tempReportIntervalMs / 1000.0, 1) + " 秒)</p>";
     html += "<p style='color:#888;font-size:13px;'>已持久化存入 Flash，2 秒后自动返回首页...</p>";
     html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
     html += "</div></body></html>";
@@ -825,10 +926,17 @@ void loop() {
     httpServer.handleClient();
     ArduinoOTA.handle();
 
-    // 3. 定时按设定的采集周期轮询一次所有探头并刷新屏幕与 HomeKit
-    static unsigned long lastTempReadTime = 0;
-    if (millis() - lastTempReadTime >= tempReportIntervalMs) {
-        lastTempReadTime = millis();
-        readAndNotifyTemperatures();
+    // 3. 定时按设定的采集周期轮询探头并刷新本地 3.2寸屏幕
+    static unsigned long lastSampleTime = 0;
+    if (millis() - lastSampleTime >= tempSampleIntervalMs) {
+        lastSampleTime = millis();
+        sampleTemperatures();
+    }
+
+    // 4. 定时按设定的上报周期向 Apple HomeKit 推送最新温度通知
+    static unsigned long lastReportTime = 0;
+    if (millis() - lastReportTime >= tempReportIntervalMs) {
+        lastReportTime = millis();
+        reportHomeKitTemperatures();
     }
 }
