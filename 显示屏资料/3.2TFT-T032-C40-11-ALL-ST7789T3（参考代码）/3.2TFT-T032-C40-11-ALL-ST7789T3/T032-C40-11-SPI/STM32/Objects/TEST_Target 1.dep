@@ -1,19 +1,0 @@
-Dependencies for Project 'TEST', Target 'Target 1': (DO NOT MODIFY !)
-CompilerVersion: 5060960::V5.06 update 7 (build 960)::.\ARMCC
-F (.\main.C)(0x6826FC7E)(--c99 -c --cpu Cortex-M3 -g -O0 --apcs=interwork --split_sections-IC:\Users\Administrator\AppData\Local\Arm\Packs\Keil\STM32F1xx_DFP\2.3.0\Device\Include-D__UVISION_VERSION="535" -DSTM32F10X_MD-o .\objects\main.o --omf_browse .\objects\main.crf --depend .\objects\main.d)
-I (stm32f10x.h)(0x5825386C)
-I (core_cm3.h)(0x5B617084)
-I (C:\Keil_v5\ARM\ARMCC\include\stdint.h)(0x6025237E)
-I (cmsis_version.h)(0x5B1F3E94)
-I (cmsis_compiler.h)(0x5B5843C6)
-I (cmsis_armcc.h)(0x5B617084)
-I (system_stm32f10x.h)(0x5825386C)
-F (.\system_stm32f10x.c)(0x4CBC5B58)(--c99 -c --cpu Cortex-M3 -g -O0 --apcs=interwork --split_sections-IC:\Users\Administrator\AppData\Local\Arm\Packs\Keil\STM32F1xx_DFP\2.3.0\Device\Include-D__UVISION_VERSION="535" -DSTM32F10X_MD-o .\objects\system_stm32f10x.o --omf_browse .\objects\system_stm32f10x.crf --depend .\objects\system_stm32f10x.d)
-I (stm32f10x.h)(0x5825386C)
-I (core_cm3.h)(0x5B617084)
-I (C:\Keil_v5\ARM\ARMCC\include\stdint.h)(0x6025237E)
-I (cmsis_version.h)(0x5B1F3E94)
-I (cmsis_compiler.h)(0x5B5843C6)
-I (cmsis_armcc.h)(0x5B617084)
-I (system_stm32f10x.h)(0x5825386C)
-F (.\startup_stm32f10x_md.s)(0x5825386C)(--cpu Cortex-M3 -g --apcs=interwork -IC:\Users\Administrator\AppData\Local\Arm\Packs\Keil\STM32F1xx_DFP\2.3.0\Device\Include--pd "__UVISION_VERSION SETA 535" --pd "STM32F10X_MD SETA 1"--list .\listings\startup_stm32f10x_md.lst --xref -o .\objects\startup_stm32f10x_md.o --depend .\objects\startup_stm32f10x_md.d)
