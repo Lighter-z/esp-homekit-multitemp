@@ -2,8 +2,8 @@
 .pio/
 .vscode/
 .system_generated/
+scratch/
 
 # Compiled binaries
 *.bin
 *.elf
-
