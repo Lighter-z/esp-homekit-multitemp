@@ -1,5 +1,7 @@
 # ESP-12F (ESP8266) 原生 Apple HomeKit 智能硬件工程指南
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+
 本项目基于 **PlatformIO** 与现代 **C/C++** 架构，为 **ESP-12F (ESP8266)** 芯片提供免网桥、原生直连苹果 HomeKit 的一站式开源固件方案。
 
 具备 **AP 网页自动配网**、**局域网本地 WebOTA 固件秒级直传升级**、**多路探头动态检测与上报** 等完整能力。
@@ -225,5 +227,15 @@ d:\project\2026\homekit_esp\
 * ☕ **￥9.9 / ￥19.9**：请喝一杯提神的瑞幸咖啡 / 享受一份下午茶
 * 🛠️ **￥38 / ￥66**：赞助一次嘉立创 PCB 打样、顺丰运费或采购温控探头与元器件
 * 👑 **￥99**：封顶大赞助，成为项目的尊贵“精神股东”
+
+---
+
+## 📄 十、 开源许可证 (License)
+
+本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** 开源协议。
+
+* **自由使用与共享**：个人用户及开源爱好者可完全免费用于学习、研究与非商业 DIY。
+* **强开源传染与防闭源商用**：任何基于本项目的衍生修改、商业再分发，或通过网络（局域网/Web/SaaS）向用户提供交互服务的行为，均必须遵照 AGPL-3.0 无条件 100% 开源所有修改后的完整源代码。
+
 
 
