@@ -9,6 +9,8 @@
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSansBold24pt7b.h>
 #include <arduino_homekit_server.h>
 #include <LittleFS.h>
 #include <vector>
@@ -560,9 +562,16 @@ void official_tft_init() {
 }
 
 // ======================== 屏幕界面绘制 (横/竖屏自适应两列四排布局) ========================
+// 屏幕局部刷新防闪烁缓存
+static char lastRenderedText[8][12] = {""};
+static uint16_t lastRenderedColor[8] = {0};
+static int lastRenderedRot = -1;
+static int lastRenderedTheme = -1;
+
 // 根据当前横/竖屏方向绘制静态背景线与顶部状态栏 (均采用 2列 x 4排 网格)
 void drawScreenLayout() {
     ScreenPalette pal = getScreenPalette();
+    tft.setFont(NULL); // 复位为默认内置字体，防止自定义字体干扰顶栏尺寸
     safeFillScreen(pal.bg);
 
     int w = tft.width();
@@ -592,9 +601,27 @@ void drawScreenLayout() {
     for (int r = 1; r < 4; r++) {
         tft.drawFastHLine(0, headerH + r * rowH, w, pal.gridLine);
     }
+
+    // 预先绘制 8 个精巧清晰加粗节点标识 (A1 ~ A8，FreeSansBold9pt7b，高约 13px) 并清空局部渲染缓存
+    tft.setFont(&FreeSansBold9pt7b);
+    tft.setTextSize(1);
+    tft.setTextColor(pal.slotIndex);
+    for (int i = 0; i < 8; i++) {
+        int col = (i < 4) ? 0 : 1;
+        int row = (i < 4) ? i : (i - 4);
+        int xLabel = portrait ? ((col == 0 ? 0 : 120) + 6) : ((col == 0 ? 0 : 160) + 4);
+        int yLabel = portrait ? (40 + row * 70 + 16) : (26 + row * 53 + 17);
+        tft.setCursor(xLabel, yLabel);
+        tft.printf("A%d", i + 1);
+        lastRenderedText[i][0] = '\0';
+        lastRenderedColor[i] = 0;
+    }
+    tft.setFont(NULL);
+    lastRenderedRot = screenRotation;
+    lastRenderedTheme = screenTheme;
 }
 
-// 刷新指定槽位 (A1~A8) 的温度数值，自动适配横屏(左右排版)/竖屏(上下大字排版)
+// 刷新指定槽位 (A1~A8) 的特大号温度数值 (FreeSansBold24pt7b)，仅在变化时局部擦除重绘
 void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     if (slotIndex < 0 || slotIndex >= 8) return;
 
@@ -603,56 +630,96 @@ void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     bool validTemp = (isOnline && temp > -50.0 && temp < 125.0);
 
     uint16_t textColor = pal.tempOffline;
+    char tempStr[12];
     if (validTemp) {
+        snprintf(tempStr, sizeof(tempStr), "%.1f", temp);
         textColor = pal.tempNormal;
         if (slotIndex < totalActiveSensors) {
             int level = getSensorAlertLevel(activeSensors[slotIndex]);
             if (level == 2) textColor = pal.tempRed;
             else if (level == 1) textColor = pal.tempOrange;
         }
+    } else {
+        snprintf(tempStr, sizeof(tempStr), "--.-");
+    }
+
+    // 若数值、颜色、方向与主题均未变化，直接跳过避免软件 SPI 闪烁
+    if (strcmp(lastRenderedText[slotIndex], tempStr) == 0 &&
+        lastRenderedColor[slotIndex] == textColor &&
+        lastRenderedRot == screenRotation &&
+        lastRenderedTheme == screenTheme) {
+        return;
     }
 
     int col = (slotIndex < 4) ? 0 : 1; // 0=左列 (A1~A4), 1=右列 (A5~A8)
     int row = (slotIndex < 4) ? slotIndex : (slotIndex - 4); // 0~3 排
 
-    int xLabel, yLabel, labelSize, xTemp, yTemp, tempSize;
+    // 确定局部擦除框与主数字基线坐标 (严格避开边框线与左上角 A1~A8 角标)
+    int clearX, clearY, clearW, clearH, baselineY;
     if (portrait) {
-        // 纵向两列四排 (每格 120x70): 上下结构大字展示
         int xBase = (col == 0) ? 0 : 120;
         int yBase = 40 + row * 70;
-        xLabel = xBase + 42; // 节点号 A1~A8 水平居中 (36px 宽)
-        yLabel = yBase + 9;
-        labelSize = 3;
-        xTemp = (col == 0) ? 5 : 126; // 温度数值水平居中 (108px 宽)
-        yTemp = yBase + 38;
-        tempSize = 3;
+        clearX = xBase + 2;
+        clearY = yBase + 19;
+        clearW = 115;
+        clearH = 48;
+        baselineY = yBase + 59;
     } else {
-        // 横向两列四排 (每格 160x53): 左右结构展示
         int xBase = (col == 0) ? 0 : 160;
         int yBase = 26 + row * 53;
-        xLabel = xBase + 8;
-        yLabel = yBase + 18;
-        labelSize = 2;
-        xTemp = xBase + 46;
-        yTemp = yBase + 14;
-        tempSize = 3;
+        clearX = xBase + 29;
+        clearY = yBase + 3;
+        clearW = 128;
+        clearH = 47;
+        baselineY = yBase + 44;
     }
 
-    // 打印节点编号 (A1 ~ A8)
-    tft.setTextSize(labelSize);
-    tft.setTextColor(pal.slotIndex, pal.bg);
-    tft.setCursor(xLabel, yLabel);
-    tft.printf("A%d", slotIndex + 1);
+    // 1. 局部擦除旧温度区域并喂狗
+    tft.fillRect(clearX, clearY, clearW, clearH, pal.bg);
+    ESP.wdtFeed();
+    yield();
 
-    // 打印温度数值 (覆写刷新，正常绿，超阈值1橙，超阈值2红)
-    tft.setTextSize(tempSize);
-    tft.setCursor(xTemp, yTemp);
-    tft.setTextColor(textColor, pal.bg);
-    if (validTemp) {
-        tft.printf("%5.1fC", temp);
+    // 2. 测量 24pt 特大粗体数字真实宽度，计算水平居中坐标
+    tft.setFont(&FreeSansBold24pt7b);
+    tft.setTextSize(1);
+    int16_t bx = 0, by = 0;
+    uint16_t bw = 0, bh = 0;
+    tft.getTextBounds(tempStr, 0, 0, &bx, &by, &bw, &bh);
+
+    bool compactUnit = ((int)bw > (clearW - 22));
+    int unitW = compactUnit ? 12 : 20;
+    int totalW = (int)bw + unitW;
+    int startX = clearX + (clearW - totalW) / 2 - bx;
+    if (startX < clearX) startX = clearX;
+
+    // 3. 打印特大号温度数值
+    tft.setTextColor(textColor);
+    tft.setCursor(startX, baselineY);
+    tft.print(tempStr);
+
+    // 4. 在数字右侧绘制精致 °C 温度单位符号
+    int endX = tft.getCursorX();
+    if (compactUnit) {
+        tft.drawCircle(endX + 2, baselineY - 26, 2, textColor);
+        tft.setFont(NULL);
+        tft.setTextSize(1);
+        tft.setCursor(endX + 5, baselineY - 8);
+        tft.print("C");
     } else {
-        tft.print(" --.-C");
+        tft.drawCircle(endX + 4, baselineY - 25, 3, textColor);
+        tft.drawCircle(endX + 4, baselineY - 25, 2, textColor);
+        tft.setFont(&FreeSansBold9pt7b);
+        tft.setTextSize(1);
+        tft.setCursor(endX + 8, baselineY);
+        tft.print("C");
     }
+
+    // 5. 复位回默认字体并更新局部渲染缓存
+    tft.setFont(NULL);
+    snprintf(lastRenderedText[slotIndex], sizeof(lastRenderedText[slotIndex]), "%s", tempStr);
+    lastRenderedColor[slotIndex] = textColor;
+    lastRenderedRot = screenRotation;
+    lastRenderedTheme = screenTheme;
 }
 
 // 刷新全部 8 个槽位
