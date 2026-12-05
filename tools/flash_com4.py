@@ -3,7 +3,7 @@ import os
 import time
 import subprocess
 
-PYTHON_PATH = r"D:\softwarre\miniconda3\python.exe"
+PYTHON_PATH = r"C:\Users\666\AppData\Roaming\uv\envs\default\Scripts\python.exe"
 ESPTOOL_PATH = r"C:\Users\666\.platformio\packages\tool-esptoolpy\esptool.py"
 FIRMWARE_BIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".pio", "build", "esp12e", "firmware.bin"))
 COM_PORT = "COM4"

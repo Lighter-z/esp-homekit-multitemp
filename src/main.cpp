@@ -89,6 +89,12 @@ unsigned long tempSampleIntervalMs = 3000;
 // 温度上报周期 (HomeKit 推送通知，毫秒)，默认 5000ms
 unsigned long tempReportIntervalMs = 5000;
 
+// 屏幕显示主题: 0=☀️ 明亮白昼模式(白底高透 · 更亮，默认), 1=🌙 荧光深色模式(黑底提亮)
+int screenTheme = 0;
+
+// 屏幕显示方向: 0=纵向正向, 1=横向正向(默认), 2=纵向反向180°, 3=横向反向180°
+int screenRotation = TFT_ROTATION;
+
 // Web 服务器与本地 WebOTA
 ESP8266WebServer httpServer(80);
 ESP8266HTTPUpdateServer httpUpdater;
@@ -234,6 +240,12 @@ void loadGlobalConfig() {
             } else if (line.startsWith("report=")) {
                 long val = line.substring(7).toInt();
                 if (val >= 1000 && val <= 60000) tempReportIntervalMs = val;
+            } else if (line.startsWith("theme=")) {
+                int val = line.substring(6).toInt();
+                if (val == 0 || val == 1) screenTheme = val;
+            } else if (line.startsWith("rotation=")) {
+                int val = line.substring(9).toInt();
+                if (val >= 0 && val <= 3) screenRotation = val;
             } else if (line.length() > 0 && isDigit(line[0])) {
                 // 向下兼容旧版单一数值格式
                 long val = line.toInt();
@@ -244,9 +256,9 @@ void loadGlobalConfig() {
             }
         }
         f.close();
-        Serial.printf("[Config] 成功加载配置 -> 采样采集: %lu ms, HomeKit上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
+        Serial.printf("[Config] 成功加载配置 -> 采样采集: %lu ms, HomeKit上报: %lu ms, 主题: %d, 方向: %d\n", tempSampleIntervalMs, tempReportIntervalMs, screenTheme, screenRotation);
     } else {
-        Serial.printf("[Config] 未找到 /config.txt，使用默认周期 -> 采样: %lu ms, 上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
+        Serial.printf("[Config] 未找到 /config.txt，使用默认配置 -> 采样: %lu ms, 上报: %lu ms, 主题: %d, 方向: %d\n", tempSampleIntervalMs, tempReportIntervalMs, screenTheme, screenRotation);
     }
 }
 
@@ -258,8 +270,10 @@ void saveGlobalConfig() {
     }
     f.printf("sample=%lu\n", tempSampleIntervalMs);
     f.printf("report=%lu\n", tempReportIntervalMs);
+    f.printf("theme=%d\n", screenTheme);
+    f.printf("rotation=%d\n", screenRotation);
     f.close();
-    Serial.printf("[Config] 周期配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
+    Serial.printf("[Config] 全局配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms, 主题: %d, 方向: %d\n", tempSampleIntervalMs, tempReportIntervalMs, screenTheme, screenRotation);
 }
 
 // ======================== 屏幕颜色常量与 3.2寸专属电荷泵配置 ========================
@@ -273,13 +287,80 @@ void saveGlobalConfig() {
 #define COLOR_ORANGE    0xFD20
 #define COLOR_RED       0xF800
 
-// 安全分块清屏/填色函数：在软件模拟 SPI 模式下，单次 fillScreen 耗时过长会导致 Soft WDT 超时
-// 此处按 20 行分块填充，每块主动喂狗 (ESP.wdtFeed) 与让出 CPU (yield)，彻底杜绝看门狗崩溃
+// 屏幕主题调色板结构体
+struct ScreenPalette {
+    uint16_t bg;          // 主背景色
+    uint16_t headerBg;    // 顶部状态栏背景色
+    uint16_t headerText;  // 顶部状态栏文字色
+    uint16_t gridLine;    // 网格分割线颜色
+    uint16_t slotIndex;   // 槽位编号颜色 (#1~#8)
+    uint16_t tempNormal;  // 正常温度字体颜色 (绿色)
+    uint16_t tempOrange;  // 预警温度字体颜色 (橙色)
+    uint16_t tempRed;     // 报警温度字体颜色 (红色)
+    uint16_t tempOffline; // 离线/空槽字体颜色 (--.-C)
+};
+
+// 根据当前 screenTheme 返回对应高亮度调色板
+ScreenPalette getScreenPalette() {
+    if (screenTheme == 1) {
+        // 🌙 荧光深色模式：黑底搭配高透光荧光字体与亮蓝顶栏
+        return {
+            COLOR_BLACK, // 纯黑背景
+            0x03DF,      // 亮海蓝顶栏 (比深藏青明显更亮)
+            COLOR_WHITE, // 纯白顶栏字
+            0x8410,      // 亮银灰网格线
+            0x7FFF,      // 亮水青序号
+            0x57EA,      // 荧光亮绿 (增加R/B通道大幅提高透光亮度)
+            0xFE20,      // 亮金橙
+            0xFA28,      // 高亮绯红
+            0x8410       // 亮银灰空槽
+        };
+    }
+    // ☀️ 明亮白昼模式 (默认)：纯白全透亮底，全屏释放 100% 背光，搭配高对比深彩字
+    return {
+        COLOR_WHITE, // 纯白主背景 (整屏透光，视觉亮度最大化)
+        0x03DF,      // 亮苹果蓝顶栏
+        COLOR_WHITE, // 纯白顶栏字
+        0xBDF7,      // 清爽银灰分割线
+        0x02BF,      // 鲜明宝石蓝序号
+        0x0460,      // 高对比深翠绿 (白底极清晰)
+        0xF400,      // 浓郁深橙 (与红、绿清晰区分)
+        0xE000,      // 醒目大红
+        0xBDF7       // 浅银灰空槽
+    };
+}
+
+// 安全分块清屏/填色函数：自动适配当前横/竖屏宽高，每 20 行喂狗防看门狗崩溃
 void safeFillScreen(uint16_t color) {
-    for (int y = 0; y < 240; y += 20) {
-        tft.fillRect(0, y, 320, 20, color);
+    int w = tft.width();
+    int h = tft.height();
+    for (int y = 0; y < h; y += 20) {
+        int sliceH = (y + 20 <= h) ? 20 : (h - y);
+        tft.fillRect(0, y, w, sliceH, color);
         ESP.wdtFeed();
         yield();
+    }
+}
+
+// 判断当前屏幕是否为纵向显示 (0 或 2)
+bool isPortraitRotation() {
+    return (screenRotation == 0 || screenRotation == 2);
+}
+
+// 将 screenRotation 应用到 ST7789 硬件寄存器并确保正显
+void applyScreenRotation() {
+    tft.setRotation(screenRotation & 3);
+    tft.invertDisplay(false); // 匹配芯片手册 0x20 (INVOFF) 正常显示，防止黑白反转
+}
+
+// 获取方向文字描述
+const char* getRotationName(int rot) {
+    switch (rot) {
+        case 0: return "纵向 - 正向 (240×320)";
+        case 1: return "横向 - 正向 (320×240)";
+        case 2: return "纵向 - 反向180° (240×320)";
+        case 3: return "横向 - 反向180° (320×240)";
+        default: return "横向 - 正向 (320×240)";
     }
 }
 
@@ -478,74 +559,98 @@ void official_tft_init() {
     Serial.println("[Official-ST7789] 官方 3.2寸专属寄存器初始化完成！");
 }
 
-// ======================== 屏幕界面绘制 (320x240 横屏 两列四行) ========================
-// 绘制两列四行的静态背景线与标签 (320x240 分辨率)
+// ======================== 屏幕界面绘制 (横/竖屏自适应两列四排布局) ========================
+// 根据当前横/竖屏方向绘制静态背景线与顶部状态栏 (均采用 2列 x 4排 网格)
 void drawScreenLayout() {
-    safeFillScreen(COLOR_BLACK);
+    ScreenPalette pal = getScreenPalette();
+    safeFillScreen(pal.bg);
 
-    // 顶部状态条背景 (高 26 像素)
-    tft.fillRect(0, 0, 320, 26, COLOR_NAVY);
-    tft.setTextColor(COLOR_WHITE, COLOR_NAVY);
+    int w = tft.width();
+    int h = tft.height();
+    bool portrait = isPortraitRotation();
+    int headerH = portrait ? 40 : 26;
+    int midX    = portrait ? 119 : 159;
+    int rowH    = portrait ? 70 : 53;
+
+    // 顶部状态栏背景与文字
+    tft.fillRect(0, 0, w, headerH, pal.headerBg);
+    tft.setTextColor(pal.headerText, pal.headerBg);
     tft.setTextSize(2);
-    tft.setCursor(6, 5);
+    tft.setCursor(portrait ? 8 : 6, portrait ? 3 : 5);
     if (WiFi.status() == WL_CONNECTED) {
         tft.print(WiFi.localIP().toString());
     } else {
         tft.print("ESP-HomeKit-Temp");
     }
 
-    tft.setCursor(185, 5);
+    tft.setCursor(portrait ? 8 : 185, portrait ? 22 : 5);
     tft.printf("Sensors: %d", totalActiveSensors);
 
-    // 顶部状态栏底部分割线
-    tft.drawFastHLine(0, 26, 320, COLOR_DARKGREY);
-
-    // 中间两列分割竖线 (x=159, 从 y=26 到 239)
-    tft.drawFastVLine(159, 26, 214, COLOR_DARKGREY);
-
-    // 4 行的分割横线 (每行约 53 像素)
+    // 顶栏底边分割线、两列中间分割竖线、4排分割横线
+    tft.drawFastHLine(0, headerH, w, pal.gridLine);
+    tft.drawFastVLine(midX, headerH, h - headerH, pal.gridLine);
     for (int r = 1; r < 4; r++) {
-        int y = 26 + r * 53;
-        tft.drawFastHLine(0, y, 320, COLOR_DARKGREY);
+        tft.drawFastHLine(0, headerH + r * rowH, w, pal.gridLine);
     }
 }
 
-// 刷新指定序号 (1~8) 的温度数值
-// 槽位 1~4 在左列，槽位 5~8 在右列 (每列宽 160，每行高 53)
+// 刷新指定槽位 (A1~A8) 的温度数值，自动适配横屏(左右排版)/竖屏(上下大字排版)
 void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     if (slotIndex < 0 || slotIndex >= 8) return;
 
-    int col = (slotIndex < 4) ? 0 : 1; // 0=左列 (槽位1~4), 1=右列 (槽位5~8)
-    int row = (slotIndex < 4) ? slotIndex : (slotIndex - 4); // 0~3 行
+    ScreenPalette pal = getScreenPalette();
+    bool portrait = isPortraitRotation();
+    bool validTemp = (isOnline && temp > -50.0 && temp < 125.0);
 
-    int xBase = (col == 0) ? 0 : 160;
-    int yBase = 26 + row * 53;
-
-    // 第一行：打印序号标签 (例如 #1 或 #5)
-    tft.setTextSize(2);
-    tft.setTextColor(COLOR_CYAN, COLOR_BLACK);
-    tft.setCursor(xBase + 8, yBase + 18);
-    tft.printf("#%d", slotIndex + 1);
-
-    // 第二行：打印温度数值 (TextSize=3 大字号覆写刷新，正常绿，超阈值1橙，超阈值2红)
-    tft.setTextSize(3);
-    tft.setCursor(xBase + 46, yBase + 14);
-    if (isOnline && temp > -50.0 && temp < 125.0) {
-        uint16_t textColor = COLOR_GREEN;
+    uint16_t textColor = pal.tempOffline;
+    if (validTemp) {
+        textColor = pal.tempNormal;
         if (slotIndex < totalActiveSensors) {
             int level = getSensorAlertLevel(activeSensors[slotIndex]);
-            if (level == 2) {
-                textColor = COLOR_RED;
-            } else if (level == 1) {
-                textColor = COLOR_ORANGE;
-            } else {
-                textColor = COLOR_GREEN;
-            }
+            if (level == 2) textColor = pal.tempRed;
+            else if (level == 1) textColor = pal.tempOrange;
         }
-        tft.setTextColor(textColor, COLOR_BLACK);
+    }
+
+    int col = (slotIndex < 4) ? 0 : 1; // 0=左列 (A1~A4), 1=右列 (A5~A8)
+    int row = (slotIndex < 4) ? slotIndex : (slotIndex - 4); // 0~3 排
+
+    int xLabel, yLabel, labelSize, xTemp, yTemp, tempSize;
+    if (portrait) {
+        // 纵向两列四排 (每格 120x70): 上下结构大字展示
+        int xBase = (col == 0) ? 0 : 120;
+        int yBase = 40 + row * 70;
+        xLabel = xBase + 42; // 节点号 A1~A8 水平居中 (36px 宽)
+        yLabel = yBase + 9;
+        labelSize = 3;
+        xTemp = (col == 0) ? 5 : 126; // 温度数值水平居中 (108px 宽)
+        yTemp = yBase + 38;
+        tempSize = 3;
+    } else {
+        // 横向两列四排 (每格 160x53): 左右结构展示
+        int xBase = (col == 0) ? 0 : 160;
+        int yBase = 26 + row * 53;
+        xLabel = xBase + 8;
+        yLabel = yBase + 18;
+        labelSize = 2;
+        xTemp = xBase + 46;
+        yTemp = yBase + 14;
+        tempSize = 3;
+    }
+
+    // 打印节点编号 (A1 ~ A8)
+    tft.setTextSize(labelSize);
+    tft.setTextColor(pal.slotIndex, pal.bg);
+    tft.setCursor(xLabel, yLabel);
+    tft.printf("A%d", slotIndex + 1);
+
+    // 打印温度数值 (覆写刷新，正常绿，超阈值1橙，超阈值2红)
+    tft.setTextSize(tempSize);
+    tft.setCursor(xTemp, yTemp);
+    tft.setTextColor(textColor, pal.bg);
+    if (validTemp) {
         tft.printf("%5.1fC", temp);
     } else {
-        tft.setTextColor(COLOR_DARKGREY, COLOR_BLACK);
         tft.print(" --.-C");
     }
 }
@@ -766,7 +871,7 @@ void handleRoot() {
 
             chunk = "<div class='" + boxClass + "'>";
             chunk += "<div class='sb-header'>";
-            chunk += "<div class='sname'>[" + String(i + 1) + "] " + String(s.name) + "</div>";
+            chunk += "<div class='sname'>[A" + String(i + 1) + "] " + String(s.name) + "</div>";
             chunk += "<div class='stemp-box'><span class='stemp' style='color:" + tempColor + ";'>" + String(s.currentTemp, 1) + " ℃</span> " + badgeHtml + "</div>";
             chunk += "</div>";
             chunk += "<div class='sinfo'>";
@@ -808,7 +913,7 @@ void handleRoot() {
             String tempColor = (level == 2) ? "#ff3b30" : ((level == 1) ? "#ff9500" : "#34c759");
 
             chunk = "<tr style='border-bottom:1px solid #f0f0f0;height:38px;'>";
-            chunk += "<td style='white-space:nowrap;'><b>[" + String(i + 1) + "]</b></td>";
+            chunk += "<td style='white-space:nowrap;'><b>A" + String(i + 1) + "</b></td>";
             chunk += "<td><span style='color:" + tempColor + ";font-weight:bold;'>" + String(s.currentTemp, 1) + "</span></td>";
             chunk += "<td><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' class='tin' style='width:46px;'></td>";
             chunk += "<td style='border-left:1px solid #e0e0e0;'><input type='number' step='0.5' min='-40.0' max='120.0' name='min1_" + String(i) + "' value='" + String(min1Val) + "' class='tin' style='width:42px;'></td>";
@@ -856,7 +961,24 @@ void handleRoot() {
     chunk += "</div></form></div>";
     httpServer.sendContent(chunk);
 
-    // 6. 发送底部升级与配网按钮，并结束分块传输
+    // 6. 发送 3.2寸大屏显示设置卡片 (显示方向自适应 & 色彩主题亮度)
+    chunk = "<div style='background:#f6f5ff;border:1.5px solid #5856d6;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
+    chunk += "<div style='font-size:14px;font-weight:bold;color:#5856d6;margin-bottom:8px;'>📺 3.2寸大屏显示设置 (方向 & 亮度主题)</div>";
+    chunk += "<div style='font-size:12px;color:#555;margin-bottom:6px;'>当前方向：<b>" + String(getRotationName(screenRotation)) + "</b></div>";
+    chunk += "<form method='POST' action='/set-rotation' style='display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px;'>";
+    chunk += "<button type='submit' name='rotation' value='1' class='btn' style='margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenRotation == 1 ? "#5856d6" : "#a5a4e8") + ";'>↔️ 横向 - 正向</button>";
+    chunk += "<button type='submit' name='rotation' value='3' class='btn' style='margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenRotation == 3 ? "#5856d6" : "#a5a4e8") + ";'>🔄 横向 - 反向180°</button>";
+    chunk += "<button type='submit' name='rotation' value='0' class='btn' style='margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenRotation == 0 ? "#5856d6" : "#a5a4e8") + ";'>↕️ 纵向 - 正向</button>";
+    chunk += "<button type='submit' name='rotation' value='2' class='btn' style='margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenRotation == 2 ? "#5856d6" : "#a5a4e8") + ";'>🔁 纵向 - 反向180°</button>";
+    chunk += "</form>";
+    chunk += "<div style='font-size:12px;color:#555;margin-bottom:6px;padding-top:10px;border-top:1px dashed #d8d6f5;'>当前主题：<b>" + String(screenTheme == 0 ? "☀️ 明亮白昼模式 (白底全透 · 更亮)" : "🌙 荧光深色模式 (黑底提亮)") + "</b></div>";
+    chunk += "<form method='POST' action='/set-theme' style='display:flex;gap:8px;'>";
+    chunk += "<button type='submit' name='theme' value='0' class='btn' style='flex:1;margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenTheme == 0 ? "#5856d6" : "#a5a4e8") + ";'>☀️ 明亮白底 (最亮)</button>";
+    chunk += "<button type='submit' name='theme' value='1' class='btn' style='flex:1;margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenTheme == 1 ? "#5856d6" : "#a5a4e8") + ";'>🌙 荧光深色 (提亮)</button>";
+    chunk += "</form></div>";
+    httpServer.sendContent(chunk);
+
+    // 7. 发送底部升级与配网按钮，并结束分块传输
     chunk = "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
     chunk += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
     chunk += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
@@ -988,6 +1110,71 @@ void handleCalibrate() {
     httpServer.send(200, "text/html", html);
 }
 
+// 接收并切换 3.2寸屏幕显示主题
+void handleSetTheme() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    if (httpServer.hasArg("theme")) {
+        int val = httpServer.arg("theme").toInt();
+        if (val == 0 || val == 1) {
+            screenTheme = val;
+            saveGlobalConfig();
+            drawScreenLayout();
+            refreshAllScreenSlots();
+            Serial.printf("[Theme] Web 端已切换屏幕主题为: %s\n", screenTheme == 0 ? "☀️ 明亮白底" : "🌙 荧光深色");
+        }
+    }
+
+    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>主题切换成功</title>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += "<meta http-equiv='refresh' content='1;url=/'>";
+    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
+    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    html += "h2{color:#5856d6;margin-bottom:10px;}</style></head><body>";
+    html += "<div class='card'><h2>🎨 屏幕主题已即时切换！</h2>";
+    html += "<p>当前已启用：<b>" + String(screenTheme == 0 ? "☀️ 明亮白昼模式 (白底高透)" : "🌙 荧光深色模式 (黑底提亮)") + "</b></p>";
+    html += "<p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>";
+    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#5856d6;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
+    html += "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+}
+
+// 接收并切换 3.2寸屏幕显示方向 (自动适配横屏/竖屏 UI 布局)
+void handleSetRotation() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    if (httpServer.hasArg("rotation")) {
+        int val = httpServer.arg("rotation").toInt();
+        if (val >= 0 && val <= 3) {
+            screenRotation = val;
+            saveGlobalConfig();
+            applyScreenRotation();
+            drawScreenLayout();
+            refreshAllScreenSlots();
+            Serial.printf("[Rotation] Web 端已切换屏幕方向为: %s\n", getRotationName(screenRotation));
+        }
+    }
+
+    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>方向切换成功</title>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += "<meta http-equiv='refresh' content='1;url=/'>";
+    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
+    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    html += "h2{color:#5856d6;margin-bottom:10px;}</style></head><body>";
+    html += "<div class='card'><h2>📺 屏幕显示方向已更新！</h2>";
+    html += "<p>当前方向：<b>" + String(getRotationName(screenRotation)) + "</b><br>UI 布局与字体大小已自动适配调整。</p>";
+    html += "<p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>";
+    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#5856d6;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
+    html += "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+}
+
 void handleResetConfig() {
     httpServer.send(200, "text/html", "<h2>已清除配置，正在重启重新配网...</h2>");
     delay(1000);
@@ -1026,26 +1213,26 @@ void setup() {
     Serial.printf("[HomeKit] 本机专属配件名称: %s\n", deviceAccessoryName);
     Serial.printf("[HomeKit] 本机专属配对码:   %s\n", deviceHomeKitPassword);
 
-    // 1. 初始化 3.2寸 ST7789 屏幕 (240x320 -> 横屏 320x240)
+    // 提前加载全局配置 (包含屏幕色彩主题与周期设置)
+    loadGlobalConfig();
+    ScreenPalette initPal = getScreenPalette();
+
+    // 1. 初始化 3.2寸 ST7789 屏幕并应用持久化的方向与亮度主题
     Serial.println("[ST7789] 正在初始化屏幕 (3.2寸 240x320, CS: GPIO0/D3)...");
     tft.init(240, 320);
-    tft.setRotation(TFT_ROTATION);
-    tft.invertDisplay(false); // 匹配芯片手册 0x20 (INVOFF) 正常显示，防止黑白反转
-    
-    // 执行官方 3.2寸专属寄存器初始化并进入黑屏
     official_tft_init();
-    safeFillScreen(COLOR_BLACK);
+    applyScreenRotation();
+    safeFillScreen(initPal.bg);
     tft.setTextWrap(false);
     
-    // 开机显示初始提示 (320x240 居中)
-    tft.setTextColor(COLOR_WHITE, COLOR_BLACK);
+    // 开机显示初始提示 (根据当前横/竖屏自适应居中)
+    tft.setTextColor((screenTheme == 0) ? COLOR_BLACK : COLOR_WHITE, initPal.bg);
     tft.setTextSize(2);
-    tft.setCursor(55, 110);
+    tft.setCursor((tft.width() - 18 * 12) / 2, tft.height() / 2 - 8);
     tft.print("System Starting...");
 
-    // 2. 扫描 DS18B20 传感器并加载历史配置
+    // 2. 扫描 DS18B20 传感器并加载历史校准配置
     scanAndRegisterSensors();
-    loadGlobalConfig();
 
     // 3. 绘制两列四行固定布局
     drawScreenLayout();
@@ -1074,6 +1261,8 @@ void setup() {
     httpServer.on("/", handleRoot);
     httpServer.on("/calibrate", handleCalibrate);
     httpServer.on("/set-interval", handleSetInterval);
+    httpServer.on("/set-theme", handleSetTheme);
+    httpServer.on("/set-rotation", handleSetRotation);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());
