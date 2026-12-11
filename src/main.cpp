@@ -105,7 +105,7 @@ struct __attribute__((packed)) TempHistoryRecord {
 
 static const char *HIST_CURR_PATH = "/hist_curr.bin";
 static const char *HIST_PREV_PATH = "/hist_prev.bin";
-static const size_t HIST_FILE_MAX_BYTES = 358400; // 单文件上限 350 KB (双文件合计 700 KB = 35,840 条)
+static const size_t HIST_FILE_MAX_BYTES = 108000; // 单文件上限 108,000 B (5,400 条)，双文件合计 216,000 B (约 211 KB = 10,800 条，按默认 2 分钟周期存满 15 天轮转覆盖)
 static const int HIST_BUF_CAP = 5;                // 内存攒 5 条再批量落盘，降低 Flash 磨损
 TempHistoryRecord histBuf[HIST_BUF_CAP];
 int histBufCount = 0;
@@ -410,7 +410,7 @@ void flushHistoryBuffer() {
             histBufCount = 0;
             return;
         }
-        Serial.println("[History] 历史文件已达到 350KB 上限，完成双文件轮转");
+        Serial.println("[History] 历史文件已达到单文件上限，完成双文件轮转");
     }
 
     f.write((const uint8_t *)histBuf, (size_t)histBufCount * sizeof(TempHistoryRecord));
