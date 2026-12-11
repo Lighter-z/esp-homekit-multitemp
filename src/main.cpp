@@ -116,6 +116,9 @@ int screenTheme = 0;
 // 屏幕显示方向: 0=纵向正向, 1=横向正向(默认), 2=纵向反向180°, 3=横向反向180°
 int screenRotation = TFT_ROTATION;
 
+// 屏幕格子排列顺序: 0=按列排(左A1~A4,右A5~A8, 默认), 1=按行排(A1/A2, A3/A4, A5/A6, A7/A8)
+int screenGridOrder = 0;
+
 // Web 服务器与本地 WebOTA
 ESP8266WebServer httpServer(80);
 ESP8266HTTPUpdateServer httpUpdater;
@@ -356,6 +359,9 @@ void loadGlobalConfig() {
             } else if (line.startsWith("rotation=")) {
                 int val = line.substring(9).toInt();
                 if (val >= 0 && val <= 3) screenRotation = val;
+            } else if (line.startsWith("grid_order=")) {
+                int val = line.substring(11).toInt();
+                if (val == 0 || val == 1) screenGridOrder = val;
             } else if (line.length() > 0 && isDigit(line[0])) {
                 // 向下兼容旧版单一数值格式
                 long val = line.toInt();
@@ -383,8 +389,9 @@ void saveGlobalConfig() {
     f.printf("history=%lu\n", historyIntervalMs);
     f.printf("theme=%d\n", screenTheme);
     f.printf("rotation=%d\n", screenRotation);
+    f.printf("grid_order=%d\n", screenGridOrder);
     f.close();
-    Serial.printf("[Config] 全局配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms, 历史: %lu ms, 主题: %d, 方向: %d\n", tempSampleIntervalMs, tempReportIntervalMs, historyIntervalMs, screenTheme, screenRotation);
+    Serial.printf("[Config] 全局配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms, 历史: %lu ms, 主题: %d, 方向: %d, 排列: %d\n", tempSampleIntervalMs, tempReportIntervalMs, historyIntervalMs, screenTheme, screenRotation, screenGridOrder);
 }
 
 // ======================== 历史温度曲线双文件环形存储 (LittleFS) ========================
@@ -714,6 +721,18 @@ static char lastRenderedText[8][12] = {""};
 static uint16_t lastRenderedColor[8] = {0};
 static int lastRenderedRot = -1;
 static int lastRenderedTheme = -1;
+static int lastRenderedGridOrder = -1;
+
+// 根据槽位索引 (0~7) 与当前排列方式计算所在列 (0~1) 与行 (0~3)
+inline void getSlotGridPos(int slotIndex, int &col, int &row) {
+    if (screenGridOrder == 1) {
+        col = slotIndex % 2; // 按行排: A1/A2, A3/A4, A5/A6, A7/A8
+        row = slotIndex / 2;
+    } else {
+        col = (slotIndex < 4) ? 0 : 1; // 按列排: 左列 A1~A4, 右列 A5~A8
+        row = (slotIndex < 4) ? slotIndex : (slotIndex - 4);
+    }
+}
 
 // 根据当前横/竖屏方向绘制静态背景线与顶部状态栏 (均采用 2列 x 4排 网格)
 void drawScreenLayout() {
@@ -754,8 +773,8 @@ void drawScreenLayout() {
     tft.setTextSize(1);
     tft.setTextColor(pal.slotIndex);
     for (int i = 0; i < 8; i++) {
-        int col = (i < 4) ? 0 : 1;
-        int row = (i < 4) ? i : (i - 4);
+        int col, row;
+        getSlotGridPos(i, col, row);
         int xLabel = portrait ? ((col == 0 ? 0 : 120) + 6) : ((col == 0 ? 0 : 160) + 4);
         int yLabel = portrait ? (40 + row * 70 + 16) : (26 + row * 53 + 17);
         tft.setCursor(xLabel, yLabel);
@@ -766,6 +785,7 @@ void drawScreenLayout() {
     tft.setFont(NULL);
     lastRenderedRot = screenRotation;
     lastRenderedTheme = screenTheme;
+    lastRenderedGridOrder = screenGridOrder;
 }
 
 // 刷新指定槽位 (A1~A8) 的特大号温度数值 (FreeSansBold24pt7b)，仅在变化时局部擦除重绘
@@ -791,16 +811,17 @@ void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
         snprintf(tempStr, sizeof(tempStr), "--.-");
     }
 
-    // 若数值、颜色、方向与主题均未变化，直接跳过避免软件 SPI 闪烁
+    // 若数值、颜色、方向、主题与排列方式均未变化，直接跳过避免软件 SPI 闪烁
     if (strcmp(lastRenderedText[slotIndex], tempStr) == 0 &&
         lastRenderedColor[slotIndex] == textColor &&
         lastRenderedRot == screenRotation &&
-        lastRenderedTheme == screenTheme) {
+        lastRenderedTheme == screenTheme &&
+        lastRenderedGridOrder == screenGridOrder) {
         return;
     }
 
-    int col = (slotIndex < 4) ? 0 : 1; // 0=左列 (A1~A4), 1=右列 (A5~A8)
-    int row = (slotIndex < 4) ? slotIndex : (slotIndex - 4); // 0~3 排
+    int col, row;
+    getSlotGridPos(slotIndex, col, row);
 
     // 确定局部擦除框与主数字基线坐标 (严格避开边框线与左上角 A1~A8 角标)
     int clearX, clearY, clearW, clearH, baselineY;
@@ -868,6 +889,7 @@ void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     lastRenderedColor[slotIndex] = textColor;
     lastRenderedRot = screenRotation;
     lastRenderedTheme = screenTheme;
+    lastRenderedGridOrder = screenGridOrder;
 }
 
 // 刷新全部 8 个槽位
@@ -1309,6 +1331,11 @@ void handleRoot() {
     chunk += "<form method='POST' action='/set-theme' style='display:flex;gap:8px;'>";
     chunk += "<button type='submit' name='theme' value='0' class='btn' style='flex:1;margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenTheme == 0 ? "#5856d6" : "#a5a4e8") + ";'>☀️ 明亮白底 (最亮)</button>";
     chunk += "<button type='submit' name='theme' value='1' class='btn' style='flex:1;margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenTheme == 1 ? "#5856d6" : "#a5a4e8") + ";'>🌙 荧光深色 (提亮)</button>";
+    chunk += "</form>";
+    chunk += "<div style='font-size:12px;color:#555;margin:10px 0 6px 0;padding-top:10px;border-top:1px dashed #d8d6f5;'>当前格子排列：<b>" + String(screenGridOrder == 1 ? "➡️ 按行排 (A1/A2, A3/A4, A5/A6, A7/A8)" : "⬇️ 按列排 (A1/A5, A2/A6, A3/A7, A4/A8)") + "</b></div>";
+    chunk += "<form method='POST' action='/set-grid-order' style='display:flex;gap:8px;'>";
+    chunk += "<button type='submit' name='grid_order' value='0' class='btn' style='flex:1;margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenGridOrder == 0 ? "#5856d6" : "#a5a4e8") + ";'>⬇️ 按列 (A1/A5, A2/A6)</button>";
+    chunk += "<button type='submit' name='grid_order' value='1' class='btn' style='flex:1;margin:0;padding:8px 4px;font-size:12px;border:none;cursor:pointer;background:" + String(screenGridOrder == 1 ? "#5856d6" : "#a5a4e8") + ";'>➡️ 按行 (A1/A2, A3/A4)</button>";
     chunk += "</form></div>";
     httpServer.sendContent(chunk);
 
@@ -1647,6 +1674,30 @@ void handleSetRotation() {
     sendHtmlResultPage(F("方向切换成功"), F("📺 屏幕显示方向已更新！"), "#5856d6", body, 1);
 }
 
+// 接收并切换 3.2寸屏幕格子排列顺序 (按列/按行)
+void handleSetGridOrder() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    if (httpServer.hasArg("grid_order")) {
+        int val = httpServer.arg("grid_order").toInt();
+        if (val == 0 || val == 1) {
+            screenGridOrder = val;
+            saveGlobalConfig();
+            drawScreenLayout();
+            refreshAllScreenSlots();
+            Serial.printf("[GridOrder] Web 端已切换屏幕排列方式为: %s\n", screenGridOrder == 1 ? "按行 (A1/A2, A3/A4)" : "按列 (A1/A5, A2/A6)");
+        }
+    }
+
+    String body = String(F("<p>当前排列：<b>"))
+                + (screenGridOrder == 1 ? F("➡️ 按行排 (A1/A2, A3/A4, A5/A6, A7/A8)") : F("⬇️ 按列排 (A1/A5, A2/A6, A3/A7, A4/A8)"))
+                + F("</b></p><p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>");
+    sendHtmlResultPage(F("排列切换成功"), F("📐 屏幕格子排列已更新！"), "#5856d6", body, 1);
+}
+
 void handleResetConfig() {
     sendHtmlResultPage(
         F("重新配网"), F("🔄 已清除网络与配对配置"), "#ff3b30",
@@ -1746,6 +1797,7 @@ void setup() {
     httpServer.on("/clear-history", handleClearHistory);
     httpServer.on("/set-theme", handleSetTheme);
     httpServer.on("/set-rotation", handleSetRotation);
+    httpServer.on("/set-grid-order", handleSetGridOrder);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());

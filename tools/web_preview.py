@@ -29,6 +29,7 @@ class SimState:
         self.history_interval_ms = 120000
         self.screen_theme = 0  # 0=明亮白昼, 1=荧光深色
         self.screen_rotation = 1  # 0=竖正, 1=横正, 2=竖反180, 3=横反180
+        self.screen_grid_order = 0  # 0=按列(A1/A5,A2/A6...), 1=按行(A1/A2,A3/A4...)
         self.sensors = [
             {"pin": 12, "slot": 1, "rom": "28:FF:64:1E:00:00:01:A1", "base": 24.5, "offset": 0.0, "min1": 10.0, "max1": 30.0, "min2": 0.0, "max2": 40.0},
             {"pin": 12, "slot": 2, "rom": "28:FF:64:1E:00:00:02:B2", "base": 31.8, "offset": -0.3, "min1": 10.0, "max1": 30.0, "min2": 0.0, "max2": 40.0},
@@ -88,7 +89,7 @@ def format_uptime(seconds: int) -> str:
     return f"{minutes}分 {secs:02d}秒"
 
 
-def render_tft_preview(sensors: list[dict], theme: int, rotation: int) -> str:
+def render_tft_preview(sensors: list[dict], theme: int, rotation: int, grid_order: int) -> str:
     """生成与 3.2 寸 ST7789 物理屏幕一致的 HTML/CSS 虚拟预览框。"""
     portrait = rotation in (0, 2)
     w, h = (240, 320) if portrait else (320, 240)
@@ -101,8 +102,9 @@ def render_tft_preview(sensors: list[dict], theme: int, rotation: int) -> str:
     c_off = "#6b7280" if theme == 1 else "#cbd5e1"
 
     slot_map = {s["slot"]: s for s in sensors}
+    slot_seq = [1, 2, 3, 4, 5, 6, 7, 8] if grid_order == 1 else [1, 5, 2, 6, 3, 7, 4, 8]
     cells = []
-    for slot in range(1, 9):
+    for slot in slot_seq:
         s = slot_map.get(slot)
         if s:
             col = c_err if s["level"] == 2 else (c_warn if s["level"] == 1 else c_norm)
@@ -134,6 +136,7 @@ def render_home_html() -> str:
         sensors = STATE.live_sensors()
         theme = STATE.screen_theme
         rotation = STATE.screen_rotation
+        grid_order = STATE.screen_grid_order
         sample_ms = STATE.sample_interval_ms
         report_ms = STATE.report_interval_ms
         hist_ms = STATE.history_interval_ms
@@ -181,7 +184,7 @@ def render_home_html() -> str:
             f"<td><select name='slot_{i}' class='tin' style='width:64px;font-weight:bold;'>{opts}</select></td></tr>"
         )
 
-    tft_preview = render_tft_preview(sensors, theme, rotation)
+    tft_preview = render_tft_preview(sensors, theme, rotation, grid_order)
     rot_names = {0: "纵向 - 正向 (240×320)", 1: "横向 - 正向 (320×240)", 2: "纵向 - 反向180° (240×320)", 3: "横向 - 反向180° (320×240)"}
 
     return f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪 (Web 预览仿真)</title>
@@ -312,9 +315,14 @@ cv.addEventListener('mousemove',onPtr);cv.addEventListener('touchmove',onPtr);lo
 <button type='submit' name='rotation' value='0' class='btn' style='margin:0;border:none;cursor:pointer;background:{"#5856d6" if rotation==0 else "#a5a4e8"};'>↕️ 纵向 - 正向</button>
 <button type='submit' name='rotation' value='2' class='btn' style='margin:0;border:none;cursor:pointer;background:{"#5856d6" if rotation==2 else "#a5a4e8"};'>🔁 纵向 - 反向180°</button>
 </form>
-<form method='POST' action='/set-theme' style='display:flex;gap:8px;'>
+<form method='POST' action='/set-theme' style='display:flex;gap:8px;margin-bottom:12px;'>
 <button type='submit' name='theme' value='0' class='btn' style='flex:1;margin:0;border:none;cursor:pointer;background:{"#5856d6" if theme==0 else "#a5a4e8"};'>☀️ 明亮白底 (最亮)</button>
 <button type='submit' name='theme' value='1' class='btn' style='flex:1;margin:0;border:none;cursor:pointer;background:{"#5856d6" if theme==1 else "#a5a4e8"};'>🌙 荧光深色 (提亮)</button>
+</form>
+<div style='font-size:12px;color:#555;margin-bottom:6px;padding-top:10px;border-top:1px dashed #d8d6f5;'>当前格子排列：<b>{"➡️ 按行排 (A1/A2, A3/A4, A5/A6, A7/A8)" if grid_order==1 else "⬇️ 按列排 (A1/A5, A2/A6, A3/A7, A4/A8)"}</b></div>
+<form method='POST' action='/set-grid-order' style='display:flex;gap:8px;'>
+<button type='submit' name='grid_order' value='0' class='btn' style='flex:1;margin:0;border:none;cursor:pointer;background:{"#5856d6" if grid_order==0 else "#a5a4e8"};'>⬇️ 按列 (A1/A5, A2/A6)</button>
+<button type='submit' name='grid_order' value='1' class='btn' style='flex:1;margin:0;border:none;cursor:pointer;background:{"#5856d6" if grid_order==1 else "#a5a4e8"};'>➡️ 按行 (A1/A2, A3/A4)</button>
 </form></div>
 </div></body></html>"""
 
@@ -403,6 +411,11 @@ class PreviewHandler(BaseHTTPRequestHandler):
             elif path == "/set-theme":
                 STATE.screen_theme = int(form.get("theme", [STATE.screen_theme])[0])
                 self._redirect_home("🎨 屏幕主题已切换")
+            elif path == "/set-grid-order":
+                val = int(form.get("grid_order", [STATE.screen_grid_order])[0])
+                if val in (0, 1):
+                    STATE.screen_grid_order = val
+                self._redirect_home("📐 屏幕格子排列已更新")
             elif path == "/clear-history":
                 STATE.history.clear()
                 self.send_response(200)
