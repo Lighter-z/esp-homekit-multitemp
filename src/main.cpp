@@ -94,8 +94,8 @@ unsigned long tempSampleIntervalMs = 3000;
 // 温度上报周期 (HomeKit 推送通知，毫秒)，默认 5000ms
 unsigned long tempReportIntervalMs = 5000;
 
-// 历史曲线记录周期 (写入环形缓冲与 LittleFS，毫秒)，默认 60000ms (1分钟)
-unsigned long historyIntervalMs = 60000;
+// 历史曲线记录周期 (写入环形缓冲与 LittleFS，毫秒)，默认 120000ms (2分钟)
+unsigned long historyIntervalMs = 120000;
 
 // 历史曲线二进制记录结构体 (严格 20 字节)
 struct __attribute__((packed)) TempHistoryRecord {
@@ -1153,10 +1153,10 @@ void handleRoot() {
             chunk += "<td style='white-space:nowrap;'><b>A" + String(s.slot) + "</b></td>";
             chunk += "<td><span style='color:" + tempColor + ";font-weight:bold;'>" + String(s.currentTemp, 1) + "</span></td>";
             chunk += "<td><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' class='tin' style='width:46px;'></td>";
-            chunk += "<td style='border-left:1px solid #e0e0e0;'><input type='number' step='0.5' min='-40.0' max='120.0' name='min1_" + String(i) + "' value='" + String(min1Val) + "' class='tin' style='width:42px;'></td>";
-            chunk += "<td style='border-right:1px solid #e0e0e0;'><input type='number' step='0.5' min='-40.0' max='120.0' name='max1_" + String(i) + "' value='" + String(max1Val) + "' class='tin' style='width:42px;'></td>";
-            chunk += "<td><input type='number' step='0.5' min='-40.0' max='120.0' name='min2_" + String(i) + "' value='" + String(min2Val) + "' class='tin' style='width:42px;'></td>";
-            chunk += "<td><input type='number' step='0.5' min='-40.0' max='120.0' name='max2_" + String(i) + "' value='" + String(max2Val) + "' class='tin' style='width:42px;'></td>";
+            chunk += "<td style='border-left:1px solid #e0e0e0;'><input type='number' step='0.5' min='-50.0' max='125.0' name='min1_" + String(i) + "' value='" + String(min1Val) + "' class='tin' style='width:42px;'></td>";
+            chunk += "<td style='border-right:1px solid #e0e0e0;'><input type='number' step='0.5' min='-50.0' max='125.0' name='max1_" + String(i) + "' value='" + String(max1Val) + "' class='tin' style='width:42px;'></td>";
+            chunk += "<td><input type='number' step='0.5' min='-50.0' max='125.0' name='min2_" + String(i) + "' value='" + String(min2Val) + "' class='tin' style='width:42px;'></td>";
+            chunk += "<td><input type='number' step='0.5' min='-50.0' max='125.0' name='max2_" + String(i) + "' value='" + String(max2Val) + "' class='tin' style='width:42px;'></td>";
             chunk += "</tr>";
             httpServer.sendContent(chunk);
         }
@@ -1282,16 +1282,16 @@ void handleRoot() {
     chunk += "</div>";
     chunk += "<div style='display:flex;justify-content:space-between;align-items:center;margin:12px 0 10px 0;'>";
     chunk += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>3. 历史曲线记录周期 (Flash 落盘):</div>";
-    chunk += "<div style='font-size:11px;color:#888;'>10000~3600000 ms (推荐 60000ms 即1分钟)</div></div>";
+    chunk += "<div style='font-size:11px;color:#888;'>10000~3600000 ms (默认 120000ms 即2分钟)</div></div>";
     chunk += "<div><input type='number' name='history_interval' min='10000' max='3600000' step='5000' value='" + String(historyIntervalMs) + "' class='tin' style='width:80px;font-weight:bold;font-size:14px;'>";
     chunk += "<span style='font-size:13px;color:#666;'> ms</span></div>";
     chunk += "</div>";
     chunk += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存周期设置并即刻生效 (掉电保存)</button>";
     chunk += "<div style='font-size:11px;color:#555;margin-top:10px;line-height:1.6;background:#e8f2fc;padding:8px;border-radius:6px;'>";
     chunk += "<b>📌 限制条件与设置建议：</b><br>";
-    chunk += "• <b>下限限制</b>：两者均不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片自发热，测温严重失准！<br>";
-    chunk += "• <b>上限限制</b>：两者均不得超过 <b>60000 ms (60秒)</b>。<br>";
-    chunk += "• <b>匹配建议</b>：建议 <b>上报周期 ≥ 采集周期</b>（例如采集设 3000ms，上报设 5000ms）。采集保证本地屏幕灵敏更新，上报避免向 HomeKit 重复广播相同读数。";
+    chunk += "• <b>采集/上报周期范围</b>：<b>1000 ~ 60000 ms</b>（低于 1 秒会导致 DS18B20 自发热失准）；<br>";
+    chunk += "• <b>历史记录周期范围</b>：<b>10000 ~ 3600000 ms</b>（默认 120000 ms 即 2 分钟，每攒满 5 条批量落盘）；<br>";
+    chunk += "• <b>匹配建议</b>：建议 <b>上报周期 ≥ 采集周期</b>（默认采集 3000ms、上报 5000ms）。";
     chunk += "</div></form></div>";
     httpServer.sendContent(chunk);
 
