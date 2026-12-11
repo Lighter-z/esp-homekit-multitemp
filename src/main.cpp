@@ -13,6 +13,7 @@
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <arduino_homekit_server.h>
 #include <LittleFS.h>
+#include <time.h>
 #include <vector>
 
 // ======================== 硬件引脚分配 ========================
@@ -92,6 +93,22 @@ unsigned long tempSampleIntervalMs = 3000;
 
 // 温度上报周期 (HomeKit 推送通知，毫秒)，默认 5000ms
 unsigned long tempReportIntervalMs = 5000;
+
+// 历史曲线记录周期 (写入环形缓冲与 LittleFS，毫秒)，默认 60000ms (1分钟)
+unsigned long historyIntervalMs = 60000;
+
+// 历史曲线二进制记录结构体 (严格 20 字节)
+struct __attribute__((packed)) TempHistoryRecord {
+    uint32_t timestamp; // Unix UTC 秒级时间戳
+    int16_t temps[8];   // 对应槽位 A1~A8 的温度 * 10 (0.1℃)，离线/未占用为 -32768
+};
+
+static const char *HIST_CURR_PATH = "/hist_curr.bin";
+static const char *HIST_PREV_PATH = "/hist_prev.bin";
+static const size_t HIST_FILE_MAX_BYTES = 358400; // 单文件上限 350 KB (双文件合计 700 KB = 35,840 条)
+static const int HIST_BUF_CAP = 5;                // 内存攒 5 条再批量落盘，降低 Flash 磨损
+TempHistoryRecord histBuf[HIST_BUF_CAP];
+int histBufCount = 0;
 
 // 屏幕显示主题: 0=☀️ 明亮白昼模式(白底高透 · 更亮，默认), 1=🌙 荧光深色模式(黑底提亮)
 int screenTheme = 0;
@@ -330,6 +347,9 @@ void loadGlobalConfig() {
             } else if (line.startsWith("report=")) {
                 long val = line.substring(7).toInt();
                 if (val >= 1000 && val <= 60000) tempReportIntervalMs = val;
+            } else if (line.startsWith("history=")) {
+                long val = line.substring(8).toInt();
+                if (val >= 10000 && val <= 3600000) historyIntervalMs = val;
             } else if (line.startsWith("theme=")) {
                 int val = line.substring(6).toInt();
                 if (val == 0 || val == 1) screenTheme = val;
@@ -360,22 +380,76 @@ void saveGlobalConfig() {
     }
     f.printf("sample=%lu\n", tempSampleIntervalMs);
     f.printf("report=%lu\n", tempReportIntervalMs);
+    f.printf("history=%lu\n", historyIntervalMs);
     f.printf("theme=%d\n", screenTheme);
     f.printf("rotation=%d\n", screenRotation);
     f.close();
-    Serial.printf("[Config] 全局配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms, 主题: %d, 方向: %d\n", tempSampleIntervalMs, tempReportIntervalMs, screenTheme, screenRotation);
+    Serial.printf("[Config] 全局配置已持久化至 LittleFS -> 采样: %lu ms, 上报: %lu ms, 历史: %lu ms, 主题: %d, 方向: %d\n", tempSampleIntervalMs, tempReportIntervalMs, historyIntervalMs, screenTheme, screenRotation);
+}
+
+// ======================== 历史温度曲线双文件环形存储 (LittleFS) ========================
+void flushHistoryBuffer() {
+    if (histBufCount <= 0) return;
+
+    File f = LittleFS.open(HIST_CURR_PATH, "a");
+    if (!f) {
+        Serial.println("[History] 打开 /hist_curr.bin 追加写入失败！");
+        histBufCount = 0;
+        return;
+    }
+    size_t currentSize = f.size();
+    if (currentSize + (size_t)histBufCount * sizeof(TempHistoryRecord) > HIST_FILE_MAX_BYTES) {
+        f.close();
+        if (LittleFS.exists(HIST_PREV_PATH)) {
+            LittleFS.remove(HIST_PREV_PATH);
+        }
+        LittleFS.rename(HIST_CURR_PATH, HIST_PREV_PATH);
+        f = LittleFS.open(HIST_CURR_PATH, "w");
+        if (!f) {
+            Serial.println("[History] 轮转后新建 /hist_curr.bin 失败！");
+            histBufCount = 0;
+            return;
+        }
+        Serial.println("[History] 历史文件已达到 350KB 上限，完成双文件轮转");
+    }
+
+    f.write((const uint8_t *)histBuf, (size_t)histBufCount * sizeof(TempHistoryRecord));
+    f.close();
+    Serial.printf("[History] 已批量落盘 %d 条历史温度记录\n", histBufCount);
+    histBufCount = 0;
+}
+
+void recordHistorySample() {
+    time_t now = time(nullptr);
+    if (now < 1700000000) {
+        // NTP 尚未对时成功，暂不记录无效时间戳
+        return;
+    }
+
+    TempHistoryRecord rec;
+    rec.timestamp = (uint32_t)now;
+    for (int slotIdx = 0; slotIdx < 8; slotIdx++) {
+        int sIdx = findSensorBySlotIndex(slotIdx);
+        if (sIdx >= 0 && activeSensors[sIdx].online) {
+            float t = activeSensors[sIdx].currentTemp;
+            if (t < -50.0f) t = -50.0f;
+            if (t > 125.0f) t = 125.0f;
+            rec.temps[slotIdx] = (int16_t)roundf(t * 10.0f);
+        } else {
+            rec.temps[slotIdx] = (int16_t)-32768;
+        }
+    }
+
+    histBuf[histBufCount++] = rec;
+    if (histBufCount >= HIST_BUF_CAP) {
+        flushHistoryBuffer();
+    }
 }
 
 // ======================== 屏幕颜色常量与 3.2寸专属电荷泵配置 ========================
 // 自定义 16-bit 565 颜色常量
 #define COLOR_BLACK     0x0000
-#define COLOR_NAVY      0x000F
-#define COLOR_DARKGREY  0x52AA
 #define COLOR_WHITE     0xFFFF
-#define COLOR_CYAN      0x07FF
-#define COLOR_GREEN     0x07E0
-#define COLOR_ORANGE    0xFD20
-#define COLOR_RED       0xF800
 
 // 屏幕主题调色板结构体
 struct ScreenPalette {
@@ -469,8 +543,8 @@ inline void official_sck_0() { digitalWrite(TFT_SCLK, LOW); }
 inline void official_sck_1() { digitalWrite(TFT_SCLK, HIGH); }
 inline void official_sda_0() { digitalWrite(TFT_MOSI, LOW); }
 inline void official_sda_1() { digitalWrite(TFT_MOSI, HIGH); }
-inline void official_rst_0() { digitalWrite(TFT_RST, LOW); }
-inline void official_rst_1() { digitalWrite(TFT_RST, HIGH); }
+inline void official_rst_0() { if (TFT_RST >= 0) digitalWrite(TFT_RST, LOW); }
+inline void official_rst_1() { if (TFT_RST >= 0) digitalWrite(TFT_RST, HIGH); }
 inline void official_dc_0()  { digitalWrite(TFT_DC, LOW); }
 inline void official_dc_1()  { digitalWrite(TFT_DC, HIGH); }
 inline void official_cs_0()  { if (TFT_CS >= 0) digitalWrite(TFT_CS, LOW); }
@@ -524,21 +598,6 @@ void official_set_add(uint16_t x, uint16_t y, uint16_t x_end, uint16_t y_end) {
     official_send_data(y_end & 0xFF);
 
     official_send_cmd(0x2C);
-}
-
-// 官方纯净清屏填充（逐行喂狗防看门狗复位）
-void official_clear(uint16_t color) {
-    official_set_add(0, 0, 319, 239);
-    uint8_t hi = color >> 8;
-    uint8_t lo = color & 0xFF;
-    for (int y = 0; y < 240; y++) {
-        for (int x = 0; x < 320; x++) {
-            official_send_data(hi);
-            official_send_data(lo);
-        }
-        ESP.wdtFeed();
-        yield();
-    }
 }
 
 // 1:1 官方 TFT_Init 完整初始化流程
@@ -972,37 +1031,40 @@ void handleRoot() {
     httpServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
     httpServer.send(200, "text/html", "");
 
-    // 1. 发送 HTML 头部、样式与运行时间计时脚本 (彻底取消页面自动刷新，防止表单输入丢失)
-    String chunk = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪</title>";
-    chunk += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    chunk += "<style>";
-    chunk += "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;background:#f0f2f5;padding:15px;margin:0;text-align:center;}";
-    chunk += ".card{background:white;max-width:540px;margin:10px auto;padding:18px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);box-sizing:border-box;}";
-    chunk += "h1{font-size:20px;color:#222;margin:5px 0;}p.sub{color:#888;font-size:13px;margin:4px 0 12px 0;}";
-    chunk += ".sbox{background:#f8f9fa;border:1.5px solid #e9ecef;border-radius:10px;padding:12px 14px;margin:10px 0;text-align:left;box-sizing:border-box;}";
-    chunk += ".sbox.alert-orange{background:#fffdf5;border-color:#ff9500;}";
-    chunk += ".sbox.alert-red{background:#fff5f5;border-color:#ff3b30;}";
-    chunk += ".sb-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;}";
-    chunk += ".sname{font-weight:bold;color:#222;font-size:15px;}";
-    chunk += ".stemp-box{display:flex;align-items:center;gap:6px;}";
-    chunk += ".stemp{font-size:22px;font-weight:bold;line-height:1;}";
-    chunk += ".badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:bold;color:white;white-space:nowrap;}";
-    chunk += ".badge-green{background:#34c759;}.badge-orange{background:#ff9500;}.badge-red{background:#ff3b30;}";
-    chunk += ".sinfo{display:flex;justify-content:space-between;flex-wrap:wrap;font-size:11px;color:#666;line-height:1.5;gap:4px;}";
-    chunk += ".sthreshold{font-size:11px;color:#555;margin-top:6px;padding-top:6px;border-top:1px dashed #e5e5e5;display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;}";
-    chunk += ".btn{display:inline-block;padding:9px 16px;margin:6px 4px;font-size:13px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}";
-    chunk += ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}";
-    chunk += ".tin{padding:4px 2px;border:1px solid #ccc;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;}";
-    chunk += "</style>";
-    chunk += "<script>";
-    chunk += "var upSec=" + String(millis() / 1000) + ";";
-    chunk += "function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;";
-    chunk += "if(d>0)return d+'天 '+(h<10?'0':'')+h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
-    chunk += "if(h>0)return h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';";
-    chunk += "return m+'分 '+(sec<10?'0':'')+sec+'秒';}";
-    chunk += "setInterval(function(){upSec++;var el=document.getElementById('uptime-box');if(el)el.innerText=fmtUp(upSec);},1000);";
-    chunk += "</script></head><body><div class='card'>";
+    // 1. 发送 HTML 头部、样式与运行时间计时脚本 (使用 PROGMEM 降低 RAM 占用，彻底取消整页刷新)
+    httpServer.sendContent_P(PSTR(
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ESP-12F 温度监测仪</title>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<style>"
+        "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;background:#f0f2f5;padding:15px;margin:0;text-align:center;}"
+        ".card{background:white;max-width:540px;margin:10px auto;padding:18px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);box-sizing:border-box;}"
+        "h1{font-size:20px;color:#222;margin:5px 0;}p.sub{color:#888;font-size:13px;margin:4px 0 12px 0;}"
+        ".sbox{background:#f8f9fa;border:1.5px solid #e9ecef;border-radius:10px;padding:12px 14px;margin:10px 0;text-align:left;box-sizing:border-box;}"
+        ".sbox.alert-orange{background:#fffdf5;border-color:#ff9500;}"
+        ".sbox.alert-red{background:#fff5f5;border-color:#ff3b30;}"
+        ".sb-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;}"
+        ".sname{font-weight:bold;color:#222;font-size:15px;}"
+        ".stemp-box{display:flex;align-items:center;gap:6px;}"
+        ".stemp{font-size:22px;font-weight:bold;line-height:1;}"
+        ".badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:bold;color:white;white-space:nowrap;}"
+        ".badge-green{background:#34c759;}.badge-orange{background:#ff9500;}.badge-red{background:#ff3b30;}"
+        ".sinfo{display:flex;justify-content:space-between;flex-wrap:wrap;font-size:11px;color:#666;line-height:1.5;gap:4px;}"
+        ".sthreshold{font-size:11px;color:#555;margin-top:6px;padding-top:6px;border-top:1px dashed #e5e5e5;display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;}"
+        ".btn{display:inline-block;padding:9px 16px;margin:6px 4px;font-size:13px;text-decoration:none;border-radius:6px;color:white;background:#007aff;}"
+        ".btn-ota{background:#34c759;}.btn-reset{background:#ff3b30;}"
+        ".tin{padding:4px 2px;border:1px solid #ccc;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;}"
+        "</style><script>var upSec="
+    ));
+    String chunk = String(millis() / 1000) + F(";");
     httpServer.sendContent(chunk);
+    httpServer.sendContent_P(PSTR(
+        "function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;"
+        "if(d>0)return d+'天 '+(h<10?'0':'')+h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';"
+        "if(h>0)return h+'小时 '+(m<10?'0':'')+m+'分 '+(sec<10?'0':'')+sec+'秒';"
+        "return m+'分 '+(sec<10?'0':'')+sec+'秒';}"
+        "setInterval(function(){upSec++;var el=document.getElementById('uptime-box');if(el)el.innerText=fmtUp(upSec);},1000);"
+        "</script></head><body><div class='card'>"
+    ));
 
     // 2. 发送标题、探头统计、累计运行时间与 HomeKit 配对码卡片
     chunk = "<h1>🌡️ DS18B20 温度监测器</h1>";
@@ -1147,6 +1209,61 @@ void handleRoot() {
         httpServer.sendContent(chunk);
     }
 
+    // 4.8 发送历史温度变化曲线卡片 (Canvas 折线图 + 离线历史数据流式加载，使用 PROGMEM 零 RAM 占用)
+    httpServer.sendContent_P(PSTR(
+        "<div style='background:#ffffff;border:1.5px solid #10b981;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>"
+        "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;'>"
+        "<div style='font-size:14px;font-weight:bold;color:#059669;'>📈 历史温度变化曲线</div>"
+        "<div style='display:flex;gap:4px;flex-wrap:wrap;' id='h-btns'>"
+        "<button type='button' onclick='loadHist(1,this)' class='hb' style='padding:4px 8px;font-size:11px;border:1px solid #10b981;border-radius:4px;background:#fff;color:#059669;cursor:pointer;'>1小时</button>"
+        "<button type='button' onclick='loadHist(6,this)' class='hb' style='padding:4px 8px;font-size:11px;border:1px solid #10b981;border-radius:4px;background:#fff;color:#059669;cursor:pointer;'>6小时</button>"
+        "<button type='button' onclick='loadHist(24,this)' class='hb' style='padding:4px 8px;font-size:11px;border:1px solid #10b981;border-radius:4px;background:#10b981;color:#fff;cursor:pointer;'>24小时</button>"
+        "<button type='button' onclick='loadHist(0,this)' class='hb' style='padding:4px 8px;font-size:11px;border:1px solid #10b981;border-radius:4px;background:#fff;color:#059669;cursor:pointer;'>全部</button>"
+        "<button type='button' onclick='clearHist()' style='padding:4px 8px;font-size:11px;border:1px solid #ef4444;border-radius:4px;background:#fff;color:#ef4444;cursor:pointer;'>清空</button>"
+        "</div></div>"
+        "<div id='h-info' style='font-size:11px;color:#666;margin-bottom:6px;'>正在加载历史数据...</div>"
+        "<div style='position:relative;width:100%;'><canvas id='h-canvas' width='540' height='240' style='width:100%;height:220px;border:1px solid #e5e7eb;border-radius:6px;background:#fafafa;touch-action:none;'></canvas></div>"
+        "<div id='h-legend' style='display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;font-size:11px;'></div>"
+        "<div id='h-tip' style='font-size:11px;color:#333;margin-top:6px;min-height:16px;font-family:monospace;'></div>"
+        "</div>"
+        "<script>(function(){"
+        "var cols=['#e11d48','#2563eb','#16a34a','#d97706','#9333ea','#0891b2','#db2777','#4b5563'];"
+        "var vis=[1,1,1,1,1,1,1,1],recs=[],curH=24;"
+        "var cv=document.getElementById('h-canvas'),ctx=cv.getContext('2d');"
+        "function fmtT(ts){var d=new Date(ts*1000);return ('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)+' '+('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}"
+        "function draw(hi){"
+        "var W=cv.width,H=cv.height,P={l:38,r:10,t:12,b:24};"
+        "ctx.clearRect(0,0,W,H);"
+        "if(!recs.length){ctx.fillStyle='#888';ctx.font='13px Arial';ctx.fillText('暂无历史记录 (NTP对时后按周期自动记录)',80,H/2);return;}"
+        "var minT=1e9,maxT=-1e9;"
+        "for(var i=0;i<recs.length;i++){for(var c=0;c<8;c++){if(!vis[c])continue;var v=recs[i].v[c];if(v!==null){if(v<minT)minT=v;if(v>maxT)maxT=v;}}}"
+        "if(minT>maxT){ctx.fillStyle='#888';ctx.font='13px Arial';ctx.fillText('请至少勾选一个通道',180,H/2);return;}"
+        "if(maxT-minT<2){minT-=1;maxT+=1;}else{var pad=(maxT-minT)*0.1;minT-=pad;maxT+=pad;}"
+        "var cw=W-P.l-P.r,ch=H-P.t-P.b;"
+        "ctx.strokeStyle='#e5e7eb';ctx.lineWidth=1;ctx.fillStyle='#666';ctx.font='10px monospace';"
+        "for(var g=0;g<=4;g++){var y=P.t+ch*g/4;ctx.beginPath();ctx.moveTo(P.l,y);ctx.lineTo(W-P.r,y);ctx.stroke();var tv=maxT-(maxT-minT)*g/4;ctx.fillText(tv.toFixed(1),4,y+3);}"
+        "var n=recs.length;"
+        "for(var x=0;x<=3;x++){var idx=Math.min(n-1,Math.floor((n-1)*x/3));var px=P.l+(n>1?cw*idx/(n-1):cw/2);ctx.fillText(fmtT(recs[idx].t).slice(6),Math.max(P.l,px-14),H-6);}"
+        "for(var c=0;c<8;c++){if(!vis[c])continue;ctx.strokeStyle=cols[c];ctx.lineWidth=1.8;ctx.beginPath();var on=0;"
+        "for(var i=0;i<n;i++){var v=recs[i].v[c];if(v===null){on=0;continue;}var px=P.l+(n>1?cw*i/(n-1):cw/2);var py=P.t+ch*(1-(v-minT)/(maxT-minT));if(!on){ctx.moveTo(px,py);on=1;}else ctx.lineTo(px,py);}ctx.stroke();}"
+        "if(hi>=0&&hi<n){var hx=P.l+(n>1?cw*hi/(n-1):cw/2);ctx.strokeStyle='#9ca3af';ctx.setLineDash([3,3]);ctx.beginPath();ctx.moveTo(hx,P.t);ctx.lineTo(hx,P.t+ch);ctx.stroke();ctx.setLineDash([]);}"
+        "}"
+        "function buildLeg(){var has=[0,0,0,0,0,0,0,0];for(var i=0;i<recs.length;i++)for(var c=0;c<8;c++)if(recs[i].v[c]!==null)has[c]=1;"
+        "var h='';for(var c=0;c<8;c++){if(!has[c])continue;h+='<span data-c=\"'+c+'\" style=\"cursor:pointer;padding:2px 6px;border-radius:4px;border:1px solid '+cols[c]+';background:'+(vis[c]?cols[c]:'#fff')+';color:'+(vis[c]?'#fff':cols[c])+';\">A'+(c+1)+'</span>';}"
+        "var lg=document.getElementById('h-legend');lg.innerHTML=h;lg.querySelectorAll('span').forEach(function(el){el.onclick=function(){var c=+this.getAttribute('data-c');vis[c]=vis[c]?0:1;buildLeg();draw(-1);};});}"
+        "window.loadHist=function(h,btn){curH=h;if(btn){document.querySelectorAll('#h-btns .hb').forEach(function(b){b.style.background='#fff';b.style.color='#059669';});btn.style.background='#10b981';btn.style.color='#fff';}"
+        "document.getElementById('h-info').innerText='加载中...';"
+        "fetch('/history.bin?hours='+h).then(function(r){return r.arrayBuffer();}).then(function(buf){"
+        "var dv=new DataView(buf),cnt=Math.floor(buf.byteLength/20);recs=[];"
+        "for(var i=0;i<cnt;i++){var o=i*20,ts=dv.getUint32(o,true),arr=[];for(var c=0;c<8;c++){var raw=dv.getInt16(o+4+c*2,true);arr.push(raw===-32768?null:raw/10);}recs.push({t:ts,v:arr});}"
+        "document.getElementById('h-info').innerText='共 '+cnt+' 条记录 ('+(buf.byteLength/1024).toFixed(1)+' KB)'+(cnt?(' | '+fmtT(recs[0].t)+' ~ '+fmtT(recs[cnt-1].t)):'');"
+        "buildLeg();draw(-1);}).catch(function(){document.getElementById('h-info').innerText='加载失败，请重试';});};"
+        "window.clearHist=function(){if(!confirm('确认清空全部历史温度曲线记录吗？'))return;fetch('/clear-history',{method:'POST'}).then(function(){loadHist(curH,null);});};"
+        "function onPtr(e){if(!recs.length)return;var rc=cv.getBoundingClientRect();var cx=(e.touches?e.touches[0].clientX:e.clientX)-rc.left;var rx=(cx/rc.width)*cv.width;var P_l=38,cw=cv.width-48;var idx=Math.round((rx-P_l)/cw*(recs.length-1));idx=Math.max(0,Math.min(recs.length-1,idx));draw(idx);var r=recs[idx],s=fmtT(r.t)+' | ';for(var c=0;c<8;c++)if(r.v[c]!==null)s+='A'+(c+1)+':'+r.v[c].toFixed(1)+'℃ ';document.getElementById('h-tip').innerText=s;}"
+        "cv.addEventListener('mousemove',onPtr);cv.addEventListener('touchmove',onPtr);loadHist(24,null);"
+        "})();</script>"
+    ));
+
     // 5. 发送采集周期与上报周期分别设置卡片
     chunk = "<div style='background:#f0f8ff;border:1.5px solid #007aff;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
     chunk += "<div style='font-size:14px;font-weight:bold;color:#007aff;margin-bottom:8px;'>⏱️ 采集与上报周期分别设置</div>";
@@ -1163,7 +1280,13 @@ void handleRoot() {
     chunk += "<div><input type='number' name='report_interval' min='1000' max='60000' step='500' value='" + String(tempReportIntervalMs) + "' class='tin' style='width:80px;font-weight:bold;font-size:14px;'>";
     chunk += "<span style='font-size:13px;color:#666;'> ms</span></div>";
     chunk += "</div>";
-    chunk += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存双周期设置并即刻生效 (掉电保存)</button>";
+    chunk += "<div style='display:flex;justify-content:space-between;align-items:center;margin:12px 0 10px 0;'>";
+    chunk += "<div><div style='font-size:13px;font-weight:bold;color:#333;'>3. 历史曲线记录周期 (Flash 落盘):</div>";
+    chunk += "<div style='font-size:11px;color:#888;'>10000~3600000 ms (推荐 60000ms 即1分钟)</div></div>";
+    chunk += "<div><input type='number' name='history_interval' min='10000' max='3600000' step='5000' value='" + String(historyIntervalMs) + "' class='tin' style='width:80px;font-weight:bold;font-size:14px;'>";
+    chunk += "<span style='font-size:13px;color:#666;'> ms</span></div>";
+    chunk += "</div>";
+    chunk += "<button type='submit' class='btn' style='background:#007aff;width:100%;margin-top:8px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存周期设置并即刻生效 (掉电保存)</button>";
     chunk += "<div style='font-size:11px;color:#555;margin-top:10px;line-height:1.6;background:#e8f2fc;padding:8px;border-radius:6px;'>";
     chunk += "<b>📌 限制条件与设置建议：</b><br>";
     chunk += "• <b>下限限制</b>：两者均不得低于 <b>1000 ms (1秒)</b>。低于1秒会导致 DS18B20 芯片自发热，测温严重失准！<br>";
@@ -1190,12 +1313,37 @@ void handleRoot() {
     httpServer.sendContent(chunk);
 
     // 7. 发送底部升级与配网按钮，并结束分块传输
-    chunk = "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>";
-    chunk += "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>";
-    chunk += "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>";
-    chunk += "</div></body></html>";
-    httpServer.sendContent(chunk);
+    httpServer.sendContent_P(PSTR(
+        "<hr style='border:0;border-top:1px solid #eee;margin:15px 0;'>"
+        "<a class='btn btn-ota' href='/update'>🚀 局域网 WebOTA 升级固件</a>"
+        "<a class='btn btn-reset' href='/reset' onclick='return confirm(\"确认要清除网络与配对配置并重新配网吗？\");'>🔄 重新配网</a>"
+        "</div></body></html>"
+    ));
     httpServer.sendContent(""); // 结束分块
+}
+
+// 统一发送操作结果提示页 (自动带 UTF-8 编码声明，合并重复 HTML 模板)
+void sendHtmlResultPage(const String &title, const String &heading, const char *color, const String &bodyHtml, int redirectSec) {
+    httpServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    httpServer.send(200, "text/html; charset=utf-8", "");
+    httpServer.sendContent_P(PSTR("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>"));
+    httpServer.sendContent(title);
+    httpServer.sendContent_P(PSTR("</title>"));
+    if (redirectSec > 0) {
+        httpServer.sendContent(String(F("<meta http-equiv='refresh' content='")) + String(redirectSec) + F(";url=/'>"));
+    }
+    httpServer.sendContent_P(PSTR(
+        "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}"
+        ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}"
+        "</style></head><body><div class='card'><h2 style='margin-bottom:10px;color:"
+    ));
+    httpServer.sendContent(color);
+    httpServer.sendContent_P(PSTR(";'>"));
+    httpServer.sendContent(heading);
+    httpServer.sendContent_P(PSTR("</h2>"));
+    httpServer.sendContent(bodyHtml);
+    httpServer.sendContent(String(F("<a href='/' style='display:inline-block;padding:8px 16px;background:")) + color + F(";color:white;text-decoration:none;border-radius:6px;margin-top:8px;'>立即返回</a></div></body></html>"));
+    httpServer.sendContent("");
 }
 
 // 接收并设置全局采集与上报周期
@@ -1220,6 +1368,13 @@ void handleSetInterval() {
             updated = true;
         }
     }
+    if (httpServer.hasArg("history_interval")) {
+        long hVal = httpServer.arg("history_interval").toInt();
+        if (hVal >= 10000 && hVal <= 3600000) {
+            historyIntervalMs = hVal;
+            updated = true;
+        }
+    }
     // 兼容旧参数名 interval
     if (httpServer.hasArg("interval")) {
         long val = httpServer.arg("interval").toInt();
@@ -1231,26 +1386,117 @@ void handleSetInterval() {
     }
 
     if (!updated) {
-        httpServer.send(200, "text/html", "<h3>⚠️ 设置失败：周期必须在 1000 ~ 60000 ms 之间！</h3><a href='/'>返回</a>");
+        sendHtmlResultPage(F("设置失败"), F("⚠️ 设置失败"), "#ff3b30", F("<p>采样/上报周期须在 1000~60000 ms，历史周期须在 10000~3600000 ms 之间！</p>"), 0);
         return;
     }
 
     saveGlobalConfig();
-    Serial.printf("[Config] Web 端已更新周期配置 -> 采集: %lu ms, 上报: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs);
+    Serial.printf("[Config] Web 端已更新周期配置 -> 采集: %lu ms, 上报: %lu ms, 历史: %lu ms\n", tempSampleIntervalMs, tempReportIntervalMs, historyIntervalMs);
 
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>设置成功</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<meta http-equiv='refresh' content='2;url=/'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
-    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "h2{color:#007aff;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>⏱️ 采集与上报周期已更新！</h2>";
-    html += "<p>• 探头采集/大屏刷新: <b>" + String(tempSampleIntervalMs) + " ms</b> (" + String((float)tempSampleIntervalMs / 1000.0, 1) + " 秒)<br>";
-    html += "• HomeKit 推送上报: <b>" + String(tempReportIntervalMs) + " ms</b> (" + String((float)tempReportIntervalMs / 1000.0, 1) + " 秒)</p>";
-    html += "<p style='color:#888;font-size:13px;'>已持久化存入 Flash，2 秒后自动返回首页...</p>";
-    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
+    String body = String(F("<p>• 探头采集/大屏刷新: <b>")) + String(tempSampleIntervalMs) + F(" ms</b> (") + String((float)tempSampleIntervalMs / 1000.0, 1) + F(" 秒)<br>")
+                + F("• HomeKit 推送上报: <b>") + String(tempReportIntervalMs) + F(" ms</b> (") + String((float)tempReportIntervalMs / 1000.0, 1) + F(" 秒)<br>")
+                + F("• 历史曲线记录: <b>") + String(historyIntervalMs) + F(" ms</b> (") + String((float)historyIntervalMs / 1000.0, 0) + F(" 秒)</p>")
+                + F("<p style='color:#888;font-size:13px;'>已持久化存入 Flash，2 秒后自动返回首页...</p>");
+    sendHtmlResultPage(F("设置成功"), F("⏱️ 周期配置已更新！"), "#007aff", body, 2);
+}
+
+// 二分查找单个有序历史文件中第一条 timestamp >= cutoff 的字节偏移
+size_t findHistoryStartOffset(File &f, uint32_t cutoff) {
+    size_t recSize = sizeof(TempHistoryRecord);
+    size_t totalRecs = f.size() / recSize;
+    if (totalRecs == 0 || cutoff == 0) return 0;
+
+    size_t lo = 0, hi = totalRecs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        f.seek(mid * recSize, SeekSet);
+        uint32_t ts = 0;
+        if (f.read((uint8_t *)&ts, sizeof(ts)) != sizeof(ts)) break;
+        if (ts < cutoff) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo * recSize;
+}
+
+void streamHistoryFile(WiFiClient &client, const char *path, size_t startOffset, size_t byteLen) {
+    if (byteLen == 0) return;
+    File f = LittleFS.open(path, "r");
+    if (!f) return;
+    f.seek(startOffset, SeekSet);
+    uint8_t buf[640]; // 每次最多读 32 条 (640 字节)，极省 RAM
+    size_t remain = byteLen;
+    while (remain > 0 && f.available()) {
+        if (!client.connected()) break;
+        size_t toRead = (remain > sizeof(buf)) ? sizeof(buf) : remain;
+        size_t n = f.read(buf, toRead);
+        if (n == 0) break;
+        client.write(buf, n);
+        remain -= n;
+        ESP.wdtFeed();
+        yield();
+    }
+    f.close();
+}
+
+// 流式下发二进制历史温度数据 (?hours=24, 0 表示全部)
+void handleHistoryData() {
+    long hours = httpServer.hasArg("hours") ? httpServer.arg("hours").toInt() : 24;
+    uint32_t cutoff = 0;
+    time_t now = time(nullptr);
+    if (hours > 0 && now > (time_t)(hours * 3600L)) {
+        cutoff = (uint32_t)(now - hours * 3600L);
+    }
+
+    size_t prevOff = 0, prevLen = 0;
+    if (LittleFS.exists(HIST_PREV_PATH)) {
+        File fp = LittleFS.open(HIST_PREV_PATH, "r");
+        if (fp) {
+            size_t sz = (fp.size() / sizeof(TempHistoryRecord)) * sizeof(TempHistoryRecord);
+            prevOff = findHistoryStartOffset(fp, cutoff);
+            if (sz > prevOff) prevLen = sz - prevOff;
+            fp.close();
+        }
+    }
+
+    size_t currOff = 0, currLen = 0;
+    if (LittleFS.exists(HIST_CURR_PATH)) {
+        File fc = LittleFS.open(HIST_CURR_PATH, "r");
+        if (fc) {
+            size_t sz = (fc.size() / sizeof(TempHistoryRecord)) * sizeof(TempHistoryRecord);
+            currOff = findHistoryStartOffset(fc, cutoff);
+            if (sz > currOff) currLen = sz - currOff;
+            fc.close();
+        }
+    }
+
+    int bufStart = 0;
+    while (bufStart < histBufCount && histBuf[bufStart].timestamp < cutoff) {
+        bufStart++;
+    }
+    size_t bufLen = (size_t)(histBufCount - bufStart) * sizeof(TempHistoryRecord);
+    size_t totalBytes = prevLen + currLen + bufLen;
+
+    httpServer.setContentLength(totalBytes);
+    httpServer.send(200, "application/octet-stream", "");
+    WiFiClient client = httpServer.client();
+    streamHistoryFile(client, HIST_PREV_PATH, prevOff, prevLen);
+    streamHistoryFile(client, HIST_CURR_PATH, currOff, currLen);
+    if (bufLen > 0) {
+        client.write((const uint8_t *)&histBuf[bufStart], bufLen);
+    }
+}
+
+// 清空历史温度记录
+void handleClearHistory() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+    if (LittleFS.exists(HIST_PREV_PATH)) LittleFS.remove(HIST_PREV_PATH);
+    if (LittleFS.exists(HIST_CURR_PATH)) LittleFS.remove(HIST_CURR_PATH);
+    histBufCount = 0;
+    Serial.println("[History] 用户已清空全部历史温度曲线记录");
+    httpServer.send(200, "application/json", "{\"ok\":true}");
 }
 
 // 接收并保存探头参数 (偏差补偿与两套温控上下限阈值)
@@ -1307,18 +1553,11 @@ void handleCalibrate() {
     // 立即刷新一次温度与界面 (重新计算颜色并刷屏)
     readAndNotifyTemperatures();
 
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>保存成功</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<meta http-equiv='refresh' content='2;url=/'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
-    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "h2{color:#34c759;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>✅ 探头参数配置已成功保存！</h2>";
-    html += "<p>偏差补偿与双套温控报警阈值已永久存入 Flash，3.2寸大屏显示颜色与 HomeKit 已即刻同步更新。</p>";
-    html += "<p style='color:#888;font-size:13px;'>2 秒后自动返回首页...</p>";
-    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
+    sendHtmlResultPage(
+        F("保存成功"), F("✅ 探头参数配置已成功保存！"), "#34c759",
+        F("<p>偏差补偿与双套温控报警阈值已永久存入 Flash，3.2寸大屏显示颜色与 HomeKit 已即刻同步更新。</p><p style='color:#888;font-size:13px;'>2 秒后自动返回首页...</p>"),
+        2
+    );
 }
 
 // 接收并保存传感器槽位编号 (A1~A8)，校验无重复后写入 Flash 并自动重启生效
@@ -1333,12 +1572,12 @@ void handleSetSlots() {
     for (int i = 0; i < totalActiveSensors; i++) {
         String argName = "slot_" + String(i);
         if (!httpServer.hasArg(argName)) {
-            httpServer.send(200, "text/html", "<h3>⚠️ 参数缺失，请返回重试！</h3><a href='/'>返回</a>");
+            sendHtmlResultPage(F("参数缺失"), F("⚠️ 参数缺失"), "#ff3b30", F("<p>请返回重新提交！</p>"), 0);
             return;
         }
         int val = httpServer.arg(argName).toInt();
         if (val < 1 || val > 8 || used[val]) {
-            httpServer.send(200, "text/html", "<h3>⚠️ 编号无效或存在重复（A1~A8 不可重复），请返回重新选择！</h3><a href='/'>返回</a>");
+            sendHtmlResultPage(F("编号冲突"), F("⚠️ 编号无效或存在重复"), "#ff3b30", F("<p>A1~A8 不可重复，请返回重新选择！</p>"), 0);
             return;
         }
         used[val] = true;
@@ -1349,19 +1588,13 @@ void handleSetSlots() {
         activeSensors[i].slot = newSlots[i];
     }
     saveSensorSlots();
+    flushHistoryBuffer();
 
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>编号已保存</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<meta http-equiv='refresh' content='4;url=/'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
-    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "h2{color:#34c759;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>✅ 传感器编号已保存！</h2>";
-    html += "<p>配置已绑定至 64 位 ROM 并写入 Flash，设备正在自动重启以同步 3.2寸屏幕、Web 后台与 HomeKit 服务...</p>";
-    html += "<p style='color:#888;font-size:13px;'>约 4 秒后将自动返回首页</p>";
-    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
+    sendHtmlResultPage(
+        F("编号已保存"), F("✅ 传感器编号已保存！"), "#34c759",
+        F("<p>配置已绑定至 64 位 ROM 并写入 Flash，设备正在自动重启以同步 3.2寸屏幕、Web 后台与 HomeKit 服务...</p><p style='color:#888;font-size:13px;'>约 4 秒后将自动返回首页</p>"),
+        4
+    );
     delay(400);
     ESP.restart();
 }
@@ -1384,18 +1617,10 @@ void handleSetTheme() {
         }
     }
 
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>主题切换成功</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<meta http-equiv='refresh' content='1;url=/'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
-    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "h2{color:#5856d6;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>🎨 屏幕主题已即时切换！</h2>";
-    html += "<p>当前已启用：<b>" + String(screenTheme == 0 ? "☀️ 明亮白昼模式 (白底高透)" : "🌙 荧光深色模式 (黑底提亮)") + "</b></p>";
-    html += "<p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>";
-    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#5856d6;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
+    String body = String(F("<p>当前已启用：<b>"))
+                + (screenTheme == 0 ? F("☀️ 明亮白昼模式 (白底高透)") : F("🌙 荧光深色模式 (黑底提亮)"))
+                + F("</b></p><p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>");
+    sendHtmlResultPage(F("主题切换成功"), F("🎨 屏幕主题已即时切换！"), "#5856d6", body, 1);
 }
 
 // 接收并切换 3.2寸屏幕显示方向 (自动适配横屏/竖屏 UI 布局)
@@ -1417,22 +1642,17 @@ void handleSetRotation() {
         }
     }
 
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>方向切换成功</title>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<meta http-equiv='refresh' content='1;url=/'>";
-    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
-    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
-    html += "h2{color:#5856d6;margin-bottom:10px;}</style></head><body>";
-    html += "<div class='card'><h2>📺 屏幕显示方向已更新！</h2>";
-    html += "<p>当前方向：<b>" + String(getRotationName(screenRotation)) + "</b><br>UI 布局与字体大小已自动适配调整。</p>";
-    html += "<p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>";
-    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#5856d6;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
-    html += "</div></body></html>";
-    httpServer.send(200, "text/html", html);
+    String body = String(F("<p>当前方向：<b>")) + String(getRotationName(screenRotation))
+                + F("</b><br>UI 布局与字体大小已自动适配调整。</p><p style='color:#888;font-size:13px;'>配置已存入 Flash，1 秒后自动返回首页...</p>");
+    sendHtmlResultPage(F("方向切换成功"), F("📺 屏幕显示方向已更新！"), "#5856d6", body, 1);
 }
 
 void handleResetConfig() {
-    httpServer.send(200, "text/html", "<h2>已清除配置，正在重启重新配网...</h2>");
+    sendHtmlResultPage(
+        F("重新配网"), F("🔄 已清除网络与配对配置"), "#ff3b30",
+        F("<p>设备正在重启，请连接热点重新配置 Wi-Fi 与 HomeKit...</p>"),
+        0
+    );
     delay(1000);
     homekit_storage_reset();
     WiFiManager wm;
@@ -1508,6 +1728,10 @@ void setup() {
     }
     Serial.printf("[WiFi] 成功连接！IP 地址: %s\n", WiFi.localIP().toString().c_str());
 
+    // 启动 NTP 网络对时（使用 UTC 秒级时间戳，前端自动按本地时区显示）
+    configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org", "time.nist.gov");
+    Serial.println("[NTP] 已启动网络对时...");
+
     // 刷新屏幕顶部状态栏的 IP 地址
     drawScreenLayout();
     refreshAllScreenSlots();
@@ -1518,14 +1742,19 @@ void setup() {
     httpServer.on("/calibrate", handleCalibrate);
     httpServer.on("/set-slots", handleSetSlots);
     httpServer.on("/set-interval", handleSetInterval);
+    httpServer.on("/history.bin", handleHistoryData);
+    httpServer.on("/clear-history", handleClearHistory);
     httpServer.on("/set-theme", handleSetTheme);
     httpServer.on("/set-rotation", handleSetRotation);
     httpServer.on("/reset", handleResetConfig);
     httpServer.begin();
     Serial.printf("[WebOTA] 本地网页升级后台已启动 -> http://%s/update\n", WiFi.localIP().toString().c_str());
 
-    // 6. 启动 ArduinoOTA 命令行推送支持
+    // 6. 启动 ArduinoOTA 命令行推送支持 (升级前自动刷写历史缓存)
     ArduinoOTA.setHostname("esp12f-temp-monitor");
+    ArduinoOTA.onStart([]() {
+        flushHistoryBuffer();
+    });
     ArduinoOTA.begin();
 
     // 7. 启动 HomeKit 核心服务
@@ -1557,5 +1786,12 @@ void loop() {
     if (millis() - lastReportTime >= tempReportIntervalMs) {
         lastReportTime = millis();
         reportHomeKitTemperatures();
+    }
+
+    // 5. 定时按历史曲线记录周期采集并批量落盘
+    static unsigned long lastHistoryTime = 0;
+    if (millis() - lastHistoryTime >= historyIntervalMs) {
+        lastHistoryTime = millis();
+        recordHistorySample();
     }
 }
