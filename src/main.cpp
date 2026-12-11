@@ -58,6 +58,8 @@ DallasTemperature ds13(&oneWire13);
 struct SensorMetadata {
     uint8_t pin;             // 12 或 13
     uint8_t indexOnBus;      // 在该引脚总线上的内部索引
+    uint8_t slot;            // 绑定的显示槽位编号 (1~8, 对应 A1~A8)
+    bool online;             // 最近一次采样是否有效在线
     DeviceAddress address;   // 64 位全球唯一 ROM 芯片硬件地址
     float rawTemp;           // 最近一次读取的有效原始温度 (摄氏度)
     float currentTemp;       // 加上 offset 后的有效最终温度 (摄氏度)
@@ -206,6 +208,92 @@ void saveSensorOffsets() {
     }
     f.close();
     Serial.println("[Calib] 探头两套温控阈值与偏差配置已成功写入 LittleFS 保存！");
+}
+
+// ======================== 探头槽位编号 (A1~A8) 持久化与映射 ========================
+void loadSensorSlots() {
+    if (!LittleFS.begin()) {
+        LittleFS.begin();
+    }
+    File f = LittleFS.open("/slots.txt", "r");
+    bool used[9] = {false};
+
+    if (f) {
+        Serial.println("[Slots] 正在加载探头槽位编号配置 /slots.txt...");
+        while (f.available()) {
+            String line = f.readStringUntil('\n');
+            line.trim();
+            if (line.length() < 10) continue;
+            int sep = line.indexOf(' ');
+            if (sep > 0) {
+                String rom = line.substring(0, sep);
+                rom.trim();
+                rom.toUpperCase();
+                int slot = line.substring(sep + 1).toInt();
+                if (slot >= 1 && slot <= 8 && !used[slot]) {
+                    for (int i = 0; i < totalActiveSensors; i++) {
+                        if (formatDeviceAddress(activeSensors[i].address) == rom && activeSensors[i].slot == 0) {
+                            activeSensors[i].slot = (uint8_t)slot;
+                            used[slot] = true;
+                            Serial.printf("  -> [Slots] ROM %s 绑定至 A%d\n", rom.c_str(), slot);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        f.close();
+    } else {
+        Serial.println("[Slots] 未找到 /slots.txt，将按检测顺序自动分配 A1~A8");
+    }
+
+    // 为未配置的新探头顺延分配最小空闲槽位
+    for (int i = 0; i < totalActiveSensors; i++) {
+        if (activeSensors[i].slot == 0) {
+            for (int s = 1; s <= 8; s++) {
+                if (!used[s]) {
+                    activeSensors[i].slot = (uint8_t)s;
+                    used[s] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 按 slot 从小到大排序，保证 Web 卡片与 HomeKit 服务树严格按 A1~A8 顺序挂载
+    for (int i = 0; i < totalActiveSensors - 1; i++) {
+        for (int j = i + 1; j < totalActiveSensors; j++) {
+            if (activeSensors[j].slot < activeSensors[i].slot) {
+                SensorMetadata tmp = activeSensors[i];
+                activeSensors[i] = activeSensors[j];
+                activeSensors[j] = tmp;
+            }
+        }
+    }
+}
+
+void saveSensorSlots() {
+    File f = LittleFS.open("/slots.txt", "w");
+    if (!f) {
+        Serial.println("[Slots] 打开 /slots.txt 写入失败！");
+        return;
+    }
+    for (int i = 0; i < totalActiveSensors; i++) {
+        f.printf("%s %u\n", formatDeviceAddress(activeSensors[i].address).c_str(), activeSensors[i].slot);
+    }
+    f.close();
+    Serial.println("[Slots] 探头槽位编号配置已成功写入 LittleFS！");
+}
+
+// 根据屏幕槽位索引 (0~7，对应 A1~A8) 查找绑定的传感器下标，未占用返回 -1
+int findSensorBySlotIndex(int slotIndex) {
+    uint8_t targetSlot = (uint8_t)(slotIndex + 1);
+    for (int i = 0; i < totalActiveSensors; i++) {
+        if (activeSensors[i].slot == targetSlot) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 // 格式化硬件从上电开始的累计运行时间 (断电后硬件清零)
@@ -634,8 +722,9 @@ void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
     if (validTemp) {
         snprintf(tempStr, sizeof(tempStr), "%.1f", temp);
         textColor = pal.tempNormal;
-        if (slotIndex < totalActiveSensors) {
-            int level = getSensorAlertLevel(activeSensors[slotIndex]);
+        int sensorIdx = findSensorBySlotIndex(slotIndex);
+        if (sensorIdx >= 0) {
+            int level = getSensorAlertLevel(activeSensors[sensorIdx]);
             if (level == 2) textColor = pal.tempRed;
             else if (level == 1) textColor = pal.tempOrange;
         }
@@ -724,11 +813,12 @@ void updateScreenSlot(int slotIndex, float temp, bool isOnline) {
 
 // 刷新全部 8 个槽位
 void refreshAllScreenSlots() {
-    for (int i = 0; i < 8; i++) {
-        if (i < totalActiveSensors) {
-            updateScreenSlot(i, activeSensors[i].currentTemp, true);
+    for (int slotIdx = 0; slotIdx < 8; slotIdx++) {
+        int sIdx = findSensorBySlotIndex(slotIdx);
+        if (sIdx >= 0 && activeSensors[sIdx].online) {
+            updateScreenSlot(slotIdx, activeSensors[sIdx].currentTemp, true);
         } else {
-            updateScreenSlot(i, 0.0, false);
+            updateScreenSlot(slotIdx, 0.0, false);
         }
     }
 }
@@ -755,6 +845,8 @@ void scanAndRegisterSensors() {
         SensorMetadata &s = activeSensors[totalActiveSensors];
         s.pin = 12;
         s.indexOnBus = i;
+        s.slot = 0;
+        s.online = false;
         ds12.getAddress(s.address, i);
         ds12.setResolution(s.address, 11); // 11位精度 (0.125°C分辨率)
         s.rawTemp = 0.0;
@@ -774,6 +866,8 @@ void scanAndRegisterSensors() {
         SensorMetadata &s = activeSensors[totalActiveSensors];
         s.pin = 13;
         s.indexOnBus = i;
+        s.slot = 0;
+        s.online = false;
         ds13.getAddress(s.address, i);
         ds13.setResolution(s.address, 11);
         s.rawTemp = 0.0;
@@ -789,6 +883,12 @@ void scanAndRegisterSensors() {
     }
 
     Serial.printf("[DS18B20] 扫描完成！共计有效注册传感器: %d 个\n", totalActiveSensors);
+
+    // 加载与 ROM 绑定的自定义槽位编号 (A1~A8) 并按槽位升序排列
+    loadSensorSlots();
+    for (int i = 0; i < totalActiveSensors; i++) {
+        snprintf(activeSensors[i].name, sizeof(activeSensors[i].name), "A%d 温度 (IO%d)", activeSensors[i].slot, activeSensors[i].pin);
+    }
 
     // 从 LittleFS 加载与芯片 ROM 绑定的历史校准偏差值
     loadSensorOffsets();
@@ -817,25 +917,33 @@ void sampleTemperatures() {
     ds12.requestTemperatures();
     ds13.requestTemperatures();
 
+    bool slotOccupied[8] = {false};
     for (int i = 0; i < totalActiveSensors; i++) {
         SensorMetadata &s = activeSensors[i];
+        int slotIdx = (int)s.slot - 1;
+        if (slotIdx >= 0 && slotIdx < 8) slotOccupied[slotIdx] = true;
+
         float raw_t = (s.pin == 12) ? ds12.getTempC(s.address) : ds13.getTempC(s.address);
 
         if (raw_t > -50.0 && raw_t < 125.0 && raw_t != 85.0) {
             s.rawTemp = raw_t;
             float final_t = raw_t + s.offset;
             s.currentTemp = final_t;
-            updateScreenSlot(i, final_t, true);
+            s.online = true;
+            updateScreenSlot(slotIdx, final_t, true);
             Serial.printf("[Sample] %s: 原始 %.2f °C, 偏差 %+.1f °C -> 呈现 %.2f °C\n", s.name, raw_t, s.offset, final_t);
         } else {
-            updateScreenSlot(i, 0.0, false);
+            s.online = false;
+            updateScreenSlot(slotIdx, 0.0, false);
             Serial.printf("[Temp Warning] %s 读取异常\n", s.name);
         }
     }
 
-    // 其余未接探头的槽位显示 --.-
-    for (int i = totalActiveSensors; i < 8; i++) {
-        updateScreenSlot(i, 0.0, false);
+    // 其余未被占用的槽位显示 --.-
+    for (int slotIdx = 0; slotIdx < 8; slotIdx++) {
+        if (!slotOccupied[slotIdx]) {
+            updateScreenSlot(slotIdx, 0.0, false);
+        }
     }
 }
 
@@ -938,7 +1046,7 @@ void handleRoot() {
 
             chunk = "<div class='" + boxClass + "'>";
             chunk += "<div class='sb-header'>";
-            chunk += "<div class='sname'>[A" + String(i + 1) + "] " + String(s.name) + "</div>";
+            chunk += "<div class='sname'>[A" + String(s.slot) + "] " + String(s.name) + "</div>";
             chunk += "<div class='stemp-box'><span class='stemp' style='color:" + tempColor + ";'>" + String(s.currentTemp, 1) + " ℃</span> " + badgeHtml + "</div>";
             chunk += "</div>";
             chunk += "<div class='sinfo'>";
@@ -980,7 +1088,7 @@ void handleRoot() {
             String tempColor = (level == 2) ? "#ff3b30" : ((level == 1) ? "#ff9500" : "#34c759");
 
             chunk = "<tr style='border-bottom:1px solid #f0f0f0;height:38px;'>";
-            chunk += "<td style='white-space:nowrap;'><b>A" + String(i + 1) + "</b></td>";
+            chunk += "<td style='white-space:nowrap;'><b>A" + String(s.slot) + "</b></td>";
             chunk += "<td><span style='color:" + tempColor + ";font-weight:bold;'>" + String(s.currentTemp, 1) + "</span></td>";
             chunk += "<td><input type='number' step='0.1' min='-30.0' max='30.0' name='offset_" + String(i) + "' value='" + String(offsetVal) + "' class='tin' style='width:46px;'></td>";
             chunk += "<td style='border-left:1px solid #e0e0e0;'><input type='number' step='0.5' min='-40.0' max='120.0' name='min1_" + String(i) + "' value='" + String(min1Val) + "' class='tin' style='width:42px;'></td>";
@@ -1000,6 +1108,42 @@ void handleRoot() {
         chunk += "• <b style='color:#ff3b30;'>严重报警 (红色)</b>：温度超出阈值2范围 (低于阈值2下限 或 高于阈值2上限)；<br>";
         chunk += "• 参数与探头 64位 ROM 硬件芯片码永久绑定，掉电不丢失。";
         chunk += "</div></form></div>";
+        httpServer.sendContent(chunk);
+
+        // 4.5 发送传感器槽位编号排序卡片 (A1~A8 自由指定)
+        chunk = "<div style='background:#f2fbf7;border:1.5px solid #34c759;border-radius:10px;padding:14px;margin:15px 0;text-align:left;'>";
+        chunk += "<div style='font-size:14px;font-weight:bold;color:#1b873f;margin-bottom:8px;'>🔢 传感器槽位编号设置 (A1 ~ A8)</div>";
+        chunk += "<form method='POST' action='/set-slots' onsubmit='return checkSlotDup();'>";
+        chunk += "<div style='overflow-x:auto;-webkit-overflow-scrolling:touch;'>";
+        chunk += "<table style='width:100%;border-collapse:collapse;font-size:12px;text-align:center;'>";
+        chunk += "<tr style='background:#e9f7ef;color:#333;font-weight:bold;height:28px;border-bottom:1px solid #ccebd8;'>";
+        chunk += "<th>当前</th><th>总线</th><th>实时温度</th><th>ROM 后4位</th><th>目标编号</th></tr>";
+        httpServer.sendContent(chunk);
+
+        for (int i = 0; i < totalActiveSensors; i++) {
+            SensorMetadata &s = activeSensors[i];
+            String romFull = formatDeviceAddress(s.address);
+            String romTail = romFull.length() >= 5 ? romFull.substring(romFull.length() - 5) : romFull;
+            chunk = "<tr style='border-bottom:1px solid #e6f4ec;height:36px;'>";
+            chunk += "<td><b>A" + String(s.slot) + "</b></td>";
+            chunk += "<td>IO" + String(s.pin) + "</td>";
+            chunk += "<td style='font-weight:bold;color:#007aff;'>" + String(s.currentTemp, 1) + " ℃</td>";
+            chunk += "<td style='font-family:monospace;color:#666;'>" + romTail + "</td>";
+            chunk += "<td><select name='slot_" + String(i) + "' class='tin' style='width:64px;font-weight:bold;'>";
+            for (int opt = 1; opt <= 8; opt++) {
+                chunk += "<option value='" + String(opt) + "'" + String(s.slot == opt ? " selected" : "") + ">A" + String(opt) + "</option>";
+            }
+            chunk += "</select></td></tr>";
+            httpServer.sendContent(chunk);
+        }
+
+        chunk = "</table></div>";
+        chunk += "<button type='submit' class='btn' style='background:#34c759;width:100%;margin-top:12px;padding:10px;font-size:14px;border:none;cursor:pointer;'>💾 保存编号排序并重启生效 (掉电保存)</button>";
+        chunk += "<div style='font-size:11px;color:#555;margin-top:8px;line-height:1.5;'>";
+        chunk += "💡 提示：用手捏住某个探头观察实时温度升高即可识别对应探头；每个编号不可重复，保存后设备将自动重启约 3 秒使屏幕、Web 与 HomeKit 完全同步。";
+        chunk += "</div></form>";
+        chunk += "<script>function checkSlotDup(){var sels=document.querySelectorAll('select[name^=\"slot_\"]');var seen={};for(var i=0;i<sels.length;i++){var v=sels[i].value;if(seen[v]){alert('存在重复的编号 A'+v+'，请为每个传感器选择不同的编号！');return false;}seen[v]=true;}return true;}</script>";
+        chunk += "</div>";
         httpServer.sendContent(chunk);
     }
 
@@ -1177,6 +1321,51 @@ void handleCalibrate() {
     httpServer.send(200, "text/html", html);
 }
 
+// 接收并保存传感器槽位编号 (A1~A8)，校验无重复后写入 Flash 并自动重启生效
+void handleSetSlots() {
+    if (httpServer.method() != HTTP_POST) {
+        httpServer.send(405, "text/plain", "Method Not Allowed");
+        return;
+    }
+
+    uint8_t newSlots[8] = {0};
+    bool used[9] = {false};
+    for (int i = 0; i < totalActiveSensors; i++) {
+        String argName = "slot_" + String(i);
+        if (!httpServer.hasArg(argName)) {
+            httpServer.send(200, "text/html", "<h3>⚠️ 参数缺失，请返回重试！</h3><a href='/'>返回</a>");
+            return;
+        }
+        int val = httpServer.arg(argName).toInt();
+        if (val < 1 || val > 8 || used[val]) {
+            httpServer.send(200, "text/html", "<h3>⚠️ 编号无效或存在重复（A1~A8 不可重复），请返回重新选择！</h3><a href='/'>返回</a>");
+            return;
+        }
+        used[val] = true;
+        newSlots[i] = (uint8_t)val;
+    }
+
+    for (int i = 0; i < totalActiveSensors; i++) {
+        activeSensors[i].slot = newSlots[i];
+    }
+    saveSensorSlots();
+
+    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>编号已保存</title>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += "<meta http-equiv='refresh' content='4;url=/'>";
+    html += "<style>body{font-family:Arial,sans-serif;background:#f0f2f5;padding:30px;text-align:center;}";
+    html += ".card{background:white;max-width:420px;margin:20px auto;padding:25px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);}";
+    html += "h2{color:#34c759;margin-bottom:10px;}</style></head><body>";
+    html += "<div class='card'><h2>✅ 传感器编号已保存！</h2>";
+    html += "<p>配置已绑定至 64 位 ROM 并写入 Flash，设备正在自动重启以同步 3.2寸屏幕、Web 后台与 HomeKit 服务...</p>";
+    html += "<p style='color:#888;font-size:13px;'>约 4 秒后将自动返回首页</p>";
+    html += "<a href='/' style='display:inline-block;padding:8px 16px;background:#007aff;color:white;text-decoration:none;border-radius:6px;'>立即返回</a>";
+    html += "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+    delay(400);
+    ESP.restart();
+}
+
 // 接收并切换 3.2寸屏幕显示主题
 void handleSetTheme() {
     if (httpServer.method() != HTTP_POST) {
@@ -1327,6 +1516,7 @@ void setup() {
     httpUpdater.setup(&httpServer, "/update");
     httpServer.on("/", handleRoot);
     httpServer.on("/calibrate", handleCalibrate);
+    httpServer.on("/set-slots", handleSetSlots);
     httpServer.on("/set-interval", handleSetInterval);
     httpServer.on("/set-theme", handleSetTheme);
     httpServer.on("/set-rotation", handleSetRotation);
